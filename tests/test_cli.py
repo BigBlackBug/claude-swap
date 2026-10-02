@@ -1263,6 +1263,9 @@ class TestAutoCommand:
         out = capsys.readouterr().out
         assert "--once" in out
         assert "Exit codes" in out
+        # The epilog is printed raw (argparse only %-formats it when it holds
+        # %(prog)), so an escaped "90%%" reached the screen doubled.
+        assert "%%" not in out
 
     def test_main_help_mentions_auto(self):
         result = subprocess.run(

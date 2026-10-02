@@ -622,10 +622,10 @@ Exit codes with --once:
   3  blocked: wanted to switch but no viable target / all exhausted
 
 Examples:
-  cswap auto                       # foreground loop, switch at 90%% used
+  cswap auto                       # foreground loop, switch at 90% used
   cswap auto --threshold 80        # switch earlier
   cswap auto --model Fable         # also switch when the Fable weekly limit is hit
-  cswap auto --seq 1/5h100 2/7d90  # wave 1 -> 2: ride 1's 5h to the end, land on 2 only below 7d 90%%
+  cswap auto --seq 1/5h100 2/7d90  # wave 1 -> 2: ride 1's 5h to the end, land on 2 only below 7d 90%
   cswap auto --json                # one JSON event per line (for scripts)
   cswap auto --once; echo $?       # single tick, outcome in exit code
   cswap auto --dry-run             # log decisions, never actually switch

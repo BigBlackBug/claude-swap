@@ -273,7 +273,7 @@ class AutoScreen(Screen):
             pass
 
     def _on_engine_event(self, event: AutoSwitchEvent) -> None:
-        if not self.is_attached:
+        if not self.is_attached or event.repeats_poll():
             return
         palette = Palette.from_theme(self.app.current_theme)
         self.query_one("#event-log", RichLog).write(event_text(event, palette=palette))

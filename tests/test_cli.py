@@ -1059,12 +1059,14 @@ class TestAutoCommand:
         tick_outcome = None  # set per test (TickOutcome)
 
         def __init__(self, switcher, settings, on_event, *, dry_run=False,
-                     state_path=None, clock=None, sequence=None):
+                     state_path=None, clock=None, sequence=None,
+                     sequence_bars=None):
             self.switcher = switcher
             self.settings = settings
             self.on_event = on_event
             self.dry_run = dry_run
             self.sequence = sequence
+            self.sequence_bars = sequence_bars
             type(self).instances.append(self)
 
         def tick(self):
@@ -1155,6 +1157,39 @@ class TestAutoCommand:
             assert payload["event"] == "no-switch"
             assert payload["schemaVersion"] == 1
 
+    def test_human_output_skips_what_the_poll_line_already_says(
+        self, temp_home, capsys
+    ):
+        """One line per quiet tick: "still under the bar" is the poll line's
+        own `42/90%`. Reasons the poll line cannot show still print, and
+        --json keeps everything (test above)."""
+        from claude_swap.autoswitch import NoSwitchEvent, PollEvent, TickOutcome
+
+        class EmittingEngine(self.FakeEngine):
+            def tick(self):
+                self.on_event(PollEvent(
+                    active={"number": 1, "email": "a@example.com"},
+                    headroom={"1": 58.0},
+                    threshold=90.0,
+                    alias="work",
+                ))
+                self.on_event(NoSwitchEvent(reason="below-threshold"))
+                self.on_event(NoSwitchEvent(reason="cooldown"))
+                return TickOutcome.NO_ACTION
+
+        with patch("claude_swap.autoswitch.AutoSwitchEngine", EmittingEngine), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(
+                 sys, "argv",
+                 ["claude-swap", "auto", "--strategy", "best", "--once"],
+             ):
+            with pytest.raises(SystemExit):
+                cli.main()
+        out = capsys.readouterr().out
+        assert "work 42/90%" in out
+        assert "below-threshold" not in out
+        assert "no switch: cooldown" in out
+
     # -- mode selection and --seq ------------------------------------
 
     def test_bare_auto_demands_a_mode(self, temp_home, capsys):
@@ -1189,6 +1224,29 @@ class TestAutoCommand:
         """A typo in a wave script must fail loudly, not silently shorten the
         wave by one element."""
         assert self._run(["--seq", "nope@example.com"], temp_home) == 1
+        assert not self.FakeEngine.instances
+
+    def test_seq_bars_reach_the_engine_per_element(self, temp_home, capsys):
+        """The account part resolves as before; the bars ride alongside, one
+        dict per element, so a repeated account keeps each pass's own."""
+        aliases = {"work": "1"}
+        with patch.object(
+            ClaudeAccountSwitcher, "resolve_account",
+            side_effect=lambda ident: (aliases.get(ident, ident), "", ""),
+        ):
+            assert self._run(
+                ["--seq", "work/5h100", "2/7d90", "1"], temp_home,
+            ) == 0
+        engine = self.FakeEngine.instances[-1]
+        assert engine.sequence == ("1", "2", "1")
+        assert engine.sequence_bars == ({"5h": 100.0}, {"7d": 90.0}, {})
+        assert "1/5h100 → 2/7d90 → 1" in capsys.readouterr().out
+
+    def test_a_malformed_seq_bar_fails_before_anything_runs(
+        self, temp_home, capsys
+    ):
+        assert self._run(["--seq", "1/90"], temp_home) == 2
+        assert "not a window bar" in capsys.readouterr().err
         assert not self.FakeEngine.instances
 
     def test_unknown_flag_errors(self, temp_home, capsys):

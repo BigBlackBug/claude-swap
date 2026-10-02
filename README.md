@@ -103,9 +103,20 @@ cswap auto --strategy consume-first   # burn the soonest-resetting account first
 
   ```bash
   cswap auto --seq 2 3 1          # numbers, aliases or emails
+  cswap auto --seq 1/5h100 2/7d90 # with bars of its own per element
   ```
 
   Walks the chain from its head — switching there first even if the account you are on still has room — leaves each account when it reaches its threshold, and **skips** any element already spent when its turn comes, so a wave finishes rather than stalling. The last account is where the wave ends: as soon as it is active the run **exits** (it also exits when every account ahead is already spent). The list is the whole route: repeat an account to visit it twice, e.g. `--seq 2 3 2 3 1`, and name the first one again at the end to come back to it (`--seq 1 2 1`). If something outside the wave moves the login — a Claude Code session that outlived a switch rewriting `~/.claude.json`, a manual `/login` or `cswap switch` — the wave judges its own element, not the account the config now names: moved onto a later element, it takes that as its next step; moved anywhere else, it switches back to its element (or on from it, if that element is itself spent). The position lives in the running process, so `--seq` cannot be combined with `--once`.
+
+  An element can carry its own bars: `/5h<pct>` and `/7d<pct>` (1–100) after the account, e.g. `1/5h100` rides account 1's 5h window to the end, `2/7d90` is landed on only while 2's week is under 90%. They beat every settings.json bar (`autoswitch.threshold*`, `autoswitch.account.<slot>.*`) for that element only — a window left unnamed keeps the bar it would have had — so the same account can mean different things at different points of the route: `--seq 1/5h50 2 1/5h100` leaves 1 at half its 5h window the first time and rides it out the second.
+
+  Each poll prints one line: the wave step, the active account's alias (or email), the window that will trigger the move as used/bar — the one you set, or a shared one if it is closer to its own bar — and where the wave goes next (`end` when it stops there):
+
+  ```
+  13:35:14  [1/2] work 5h 22/90% -> home
+  ```
+
+  Outside a wave it is just `work 7d 40/90%`. A quiet tick is that one line: the "no switch: below-threshold" that used to follow it is left out of human output (`--json` keeps it, and every other account's numbers, in `windowsPct`).
 - **Strategies** (`--strategy`, or `cswap config set autoswitch.strategy`): `best` (default) stays put until the active account nears its limit, then moves to the account with the most quota left. `consume-first` proactively keeps you on the account whose **weekly window resets soonest** — use-it-or-lose-it — switching to a sooner-resetting account (with room to spare) even below the threshold, so perishable weekly quota isn't wasted.
 - Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
 - It fails safe: if a usage check errors it keeps trusting the last-known numbers while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message).

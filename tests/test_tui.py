@@ -1376,6 +1376,29 @@ class TestAutoScreen:
 
             assert len(app.screen.query_one("#event-log", RichLog).lines) > 0
 
+    async def test_the_log_skips_what_the_poll_line_already_says(
+        self, tmp_path, fake_engine
+    ):
+        """"Still under the bar" is the poll line's own `22/90%`; logging it
+        again doubled every quiet tick."""
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import RichLog
+
+            log = app.screen.query_one("#event-log", RichLog)
+            before = len(log.lines)
+            app.screen._on_engine_event(NoSwitchEvent(reason="below-threshold"))
+            await settle(pilot)
+            assert len(log.lines) == before
+            app.screen._on_engine_event(NoSwitchEvent(reason="cooldown"))
+            await settle(pilot)
+            assert len(log.lines) > before
+
     async def test_go_live_requires_confirmation(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path

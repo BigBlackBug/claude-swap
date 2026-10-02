@@ -2004,6 +2004,11 @@ class ClaudeAccountSwitcher:
         data = self._get_sequence_data() or {}
         return data.get("accounts", {}).get(str(account_num), {}).get("email", "")
 
+    def account_alias(self, account_num: str) -> str:
+        """Stored alias for a slot; empty string when it has none."""
+        data = self._get_sequence_data() or {}
+        return data.get("accounts", {}).get(str(account_num), {}).get("alias") or ""
+
     def current_account_number(self) -> str | None:
         """Slot of the live login; ``None`` when there is none or it's unmanaged.
 

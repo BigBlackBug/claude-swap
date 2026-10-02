@@ -257,7 +257,8 @@ class TestConfigMisc:
 
         class FakeEngine:
             def __init__(self, switcher, settings, on_event, *, dry_run=False,
-                         state_path=None, clock=None, sequence=None):
+                         state_path=None, clock=None, sequence=None,
+                         sequence_bars=None):
                 captured["settings"] = settings
 
             def tick(self):

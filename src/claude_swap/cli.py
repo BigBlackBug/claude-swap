@@ -625,6 +625,7 @@ Examples:
   cswap auto                       # foreground loop, switch at 90%% used
   cswap auto --threshold 80        # switch earlier
   cswap auto --model Fable         # also switch when the Fable weekly limit is hit
+  cswap auto --seq 1/5h100 2/7d90  # wave 1 -> 2: ride 1's 5h to the end, land on 2 only below 7d 90%%
   cswap auto --json                # one JSON event per line (for scripts)
   cswap auto --once; echo $?       # single tick, outcome in exit code
   cswap auto --dry-run             # log decisions, never actually switch
@@ -702,8 +703,10 @@ Defaults live in settings.json in the backup root; flags override them.
             "leaving each when it reaches its threshold, and exit once the "
             "last one is active. Accepts numbers, aliases or emails. Repeat "
             "an account to visit it twice (end with the first one, e.g. "
-            "'1 2 1', to come back to it). Position is held in memory, so it "
-            "cannot be combined with --once"
+            "'1 2 1', to come back to it). Give an element its own bars with "
+            "'/5h<pct>' and '/7d<pct>' (1-100), e.g. '1/5h100 2/7d90'; they "
+            "beat settings.json for that element only. Position is held in "
+            "memory, so it cannot be combined with --once"
         ),
     )
     parser.add_argument(
@@ -723,7 +726,19 @@ Defaults live in settings.json in the backup root; flags override them.
             "the running process, so a single tick has nowhere to remember it"
         )
 
-    from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent
+    from claude_swap.autoswitch import (
+        AutoSwitchEngine,
+        AutoSwitchEvent,
+        parse_sequence_element,
+        sequence_label,
+    )
+
+    seq_elements: list[tuple[str, dict[str, float]]] = []
+    for item in args.seq or ():
+        try:
+            seq_elements.append(parse_sequence_element(item))
+        except ValueError as e:
+            parser.error(f"--seq {e}")
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import load_settings, merged_with_cli
 
@@ -731,6 +746,8 @@ Defaults live in settings.json in the backup root; flags override them.
         print(json.dumps(event.to_json()), flush=True)
 
     def human_emit(event: AutoSwitchEvent) -> None:
+        if event.repeats_poll():
+            return
         stamp = _time.strftime("%H:%M:%S")
         line = event.human()
         if event.kind == "switch":
@@ -751,13 +768,16 @@ Defaults live in settings.json in the backup root; flags override them.
         settings = merged_with_cli(load_settings(switcher.backup_dir), args)
 
         sequence: tuple[str, ...] | None = None
-        if args.seq:
+        sequence_bars: tuple[dict[str, float], ...] | None = None
+        if seq_elements:
             # Resolved before the first tick: a typo in a wave script must
             # fail loudly, not silently shorten the wave. Duplicates are kept
             # — repeating an account is how you ask to visit it twice.
             sequence = tuple(
-                switcher.resolve_account(item)[0] for item in args.seq
+                switcher.resolve_account(account)[0]
+                for account, _bars in seq_elements
             )
+            sequence_bars = tuple(bars for _account, bars in seq_elements)
         elif not _auto_mode_is_explicit(args, switcher):
             error(
                 "Error: choose a mode — '--seq <accounts...>' to run one "
@@ -774,6 +794,7 @@ Defaults live in settings.json in the backup root; flags override them.
             jsonl_emit if args.json else human_emit,
             dry_run=args.dry_run,
             sequence=sequence,
+            sequence_bars=sequence_bars,
         )
 
         if args.once:
@@ -785,7 +806,8 @@ Defaults live in settings.json in the backup root; flags override them.
             print(
                 dimmed(
                     (
-                        f"Auto-switch wave: {' → '.join(sequence)}, "
+                        f"Auto-switch wave: "
+                        f"{sequence_label(sequence, sequence_bars or ())}, "
                         f"every {settings.interval_seconds:.0f}s"
                         if sequence
                         else f"Auto-switch running: threshold "

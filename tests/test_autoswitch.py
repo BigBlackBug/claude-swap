@@ -28,7 +28,9 @@ from claude_swap.autoswitch import (
     TickOutcome,
     UnquarantineEvent,
     _recovery_is_useful,
+    parse_sequence_element,
     pct_label,
+    sequence_label,
 )
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import FetchRecord, UsageEntry
@@ -2013,24 +2015,73 @@ class TestEventsShape:
         assert payload["to"] == {"number": 2, "email": "b@example.com"}
 
     def test_poll_event_human_line(self, harness):
+        """The active account and how far its nearest window is from its bar
+        — nothing else. The other accounts' numbers used to trail the line as
+        "others: #2: ...", burying the one number a person is waiting on;
+        they stay in the JSON (``headroomPct``/``windowsPct``)."""
         harness.tick_with_usage({"1": _usage(42), "2": _usage(10), "3": None})
         poll = next(e for e in harness.events if isinstance(e, PollEvent))
-        line = poll.human()
-        assert "Account-1" in line and "42% used" in line
-        # Others show per-window pcts, not just the ambiguous binding pct.
-        assert "#2: 5h 10% · 7d 0%" in line
-        assert "#3: ?" in line
+        assert poll.human() == "a@example.com 5h 42/90%"
+        assert poll.to_json()["windowsPct"]["2"] == {"5h": 10.0, "7d": 0.0}
+
+    def test_poll_event_names_the_account_by_its_alias(self, harness):
+        harness.switcher.set_alias("1", "work")
+        harness.tick_with_usage({"1": _usage(42), "2": _usage(10)})
+        poll = next(e for e in harness.events if isinstance(e, PollEvent))
+        assert poll.human() == "work 5h 42/90%"
+        assert poll.to_json()["alias"] == "work"
+
+    def test_poll_event_shows_the_window_nearest_its_bar(self, temp_home):
+        """That window decides the switch: 5h 22% of 99.9 is 78 away, 7d 40%
+        of 90 only 50."""
+        h = EngineHarness(temp_home, threshold_5h=99.9, threshold_7d=90.0)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        h.tick_with_usage({"1": _usage7(22, 40), "2": _usage7(5, 5)})
+        poll = next(e for e in h.events if isinstance(e, PollEvent))
+        assert poll.human() == "a@example.com 7d 40/90%"
+        assert poll.to_json()["barsPct"] == {"5h": 99.9, "7d": 90.0}
+
+    def test_poll_event_over_the_bar_reads_over_it(self):
+        poll = PollEvent(
+            active={"number": 1, "email": "a@example.com"},
+            headroom={"1": 5.0},
+            threshold=90.0,
+            windows={"1": {"5h": 95.0, "7d": 10.0}},
+            bars={"5h": 90.0, "7d": 90.0},
+        )
+        assert poll.human() == "a@example.com 5h 95/90%"
+
+    def test_poll_event_never_rounds_up_onto_the_bar(self):
+        """89.6% does not switch at 90, so it must not read "90/90%"."""
+        poll = PollEvent(
+            active={"number": 1, "email": "a@example.com"},
+            headroom={"1": 10.4},
+            threshold=90.0,
+            windows={"1": {"5h": 89.6, "7d": 10.0}},
+        )
+        assert poll.human() == "a@example.com 5h 89/90%"
+
+    def test_poll_event_without_usage(self):
+        poll = PollEvent(
+            active={"number": 1, "email": "a@example.com"},
+            headroom={"1": None},
+            threshold=90.0,
+            fetch_errors={"1": "http-429"},
+        )
+        assert poll.human() == "a@example.com usage unknown (http-429)"
 
     def test_poll_event_windows_match_the_decision_set(self, temp_home):
         # Scoped windows appear only when configured: rendering an ignored
         # Fable 100% next to a switch onto that account would read as a bug.
         usage = {
-            "1": _usage(42),
-            "2": {
+            "1": {
                 "five_hour": {"pct": 3.0},
                 "seven_day": {"pct": 89.0},
-                "scoped": [{"name": "Fable", "pct": 21.0}],
+                "scoped": [{"name": "Fable", "pct": 89.5}],
             },
+            "2": _usage(42),
         }
 
         def build(**kw):
@@ -2043,16 +2094,15 @@ class TestEventsShape:
         plain = build()
         plain.tick_with_usage(usage)
         poll = next(e for e in plain.events if isinstance(e, PollEvent))
-        assert "#2: 5h 3% · 7d 89%" in poll.human()
-        assert "Fable" not in poll.human()
-        assert poll.to_json()["windowsPct"]["2"] == {"5h": 3.0, "7d": 89.0}
+        assert poll.human() == "a@example.com 7d 89/90%"
+        assert poll.to_json()["windowsPct"]["1"] == {"5h": 3.0, "7d": 89.0}
 
         modeled = build(model="Fable")
         modeled.tick_with_usage(usage)
         poll = next(e for e in modeled.events if isinstance(e, PollEvent))
-        assert "#2: 5h 3% · 7d 89% · Fable 21%" in poll.human()
-        assert poll.to_json()["windowsPct"]["2"] == {
-            "5h": 3.0, "7d": 89.0, "Fable": 21.0,
+        assert poll.human() == "a@example.com Fable 89/90%"
+        assert poll.to_json()["windowsPct"]["1"] == {
+            "5h": 3.0, "7d": 89.0, "Fable": 89.5,
         }
 
 
@@ -2274,7 +2324,7 @@ class TestPctLabel:
             headroom={"1": 40.0},
             threshold=99.9,
         )
-        assert "switch at 99.9%" in poll.human()
+        assert poll.human() == "a@example.com 60/99.9%"
 
     def test_below_threshold_detail_shows_fractional_threshold(self, temp_home):
         h = EngineHarness(temp_home, threshold=99.9)
@@ -3029,6 +3079,228 @@ class TestSequenceWave:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestSequenceElementBars:
+    """`cswap auto --seq 2/5h100 3/7d90` — bars written on the chain itself.
+
+    They belong to the ELEMENT, not the account: the same account can be left
+    early on one pass and ridden out on another, and an element's bars also
+    decide whether it is worth landing on when its turn comes.
+    """
+
+    def _harness(self, temp_home: Path, chain, bars, **kwargs):
+        h = EngineHarness(temp_home, **kwargs)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("a@example.com", 1)
+        h.engine = h._make_engine(sequence=chain, sequence_bars=bars)
+        return h
+
+    def _poll(self, h) -> PollEvent:
+        return [e for e in h.events if isinstance(e, PollEvent)][-1]
+
+    def test_an_element_bar_beats_the_shared_threshold(self, temp_home):
+        """`2/5h100`: 95% would leave on the shared 90, the element rides on
+        until its 5h window is spent."""
+        h = self._harness(temp_home, ("2", "3"), ({"5h": 100.0}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.NO_ACTION
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(100, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.engine._seq_done is True
+
+    def test_an_unnamed_window_keeps_the_shared_bar(self, temp_home):
+        h = self._harness(temp_home, ("2", "3"), ({"5h": 100.0}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 91), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_an_element_bar_beats_the_accounts_settings_override(
+        self, temp_home,
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("b@example.com", 2)
+        settings_path(h.switcher.backup_dir).write_text(
+            json.dumps({"autoswitch": {"account": {"2": {"threshold5h": 60}}}})
+        )
+        h.engine = h._make_engine(
+            sequence=("2", "1"), sequence_bars=({"5h": 80.0}, {}),
+        )
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(70, 5),
+        }) is TickOutcome.NO_ACTION
+
+    def test_a_last_element_over_its_own_bar_is_not_landed_on(
+        self, temp_home,
+    ):
+        """`3/7d50` with 3's week 60% gone: landing there would hand over an
+        account the user said to spare, so the wave ends where it stands."""
+        h = self._harness(temp_home, ("2", "3"), ({}, {"7d": 50.0}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 60),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+        assert h.engine._seq_done is True
+
+    def test_the_same_account_is_read_on_each_elements_bars(self, temp_home):
+        """`2/5h50 3 2/5h100`: 2 is left at 60% the first time and taken
+        back at that same 60% the second."""
+        h = self._harness(
+            temp_home, ("2", "3", "2"), ({"5h": 50.0}, {}, {"5h": 100.0}),
+        )
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(95, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert h.engine.sequence_position == 2
+        assert h.engine._seq_done is True
+
+    def test_a_landing_is_credited_to_the_element_aimed_at(self, temp_home):
+        """`3 2/5h50 2/5h100` with 2 at 60%: the first copy of 2 is spent and
+        skipped, the second is the target. Crediting the landing to the first
+        copy would put the wave one step short of its end."""
+        h = self._harness(
+            temp_home, ("3", "2", "2"), ({}, {"5h": 50.0}, {"5h": 100.0}),
+        )
+        h.make_live("c@example.com", 3)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(95, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert h.engine.sequence_position == 2
+        assert h.engine._seq_done is True
+
+    def test_the_same_account_next_in_line_is_stepped_onto_in_place(
+        self, temp_home,
+    ):
+        """`2/5h50 2/5h100 3`: when 2 passes 50 the next element is 2 again —
+        the account already active. That is a step, not a switch."""
+        h = self._harness(
+            temp_home, ("2", "2", "3"), ({"5h": 50.0}, {"5h": 100.0}, {}),
+        )
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.events.clear()
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+        assert h.engine.sequence_position == 1
+        assert not any(isinstance(e, SwitchEvent) for e in h.events)
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(100, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.engine._seq_done is True
+
+    def test_bars_must_match_the_chain(self, temp_home):
+        h = EngineHarness(temp_home)
+        with pytest.raises(ValueError):
+            h._make_engine(sequence=("1", "2"), sequence_bars=({},))
+
+    # -- the poll line ------------------------------------------------------
+
+    def test_poll_line_shows_step_bar_and_next_element(self, temp_home):
+        """`--seq 2/5h100 3`: the bar shown is the element's own."""
+        h = self._harness(temp_home, ("2", "3"), ({"5h": 100.0}, {}))
+        h.switcher.set_alias("2", "work")
+        h.switcher.set_alias("3", "home")
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(22, 5), "3": _usage7(5, 5)})
+        assert self._poll(h).human() == "[1/2] work 5h 22/100% -> home"
+        payload = self._poll(h).to_json()
+        assert payload["barsPct"] == {"5h": 100.0, "7d": 90.0}
+        assert payload["wave"] == {
+            "step": 1, "of": 2,
+            "next": {"number": 3, "email": "c@example.com", "alias": "home"},
+        }
+
+    def test_poll_line_names_the_element_the_wave_would_really_take(
+        self, temp_home,
+    ):
+        """3 is already spent, so the wave would go straight on to 1."""
+        h = self._harness(temp_home, ("2", "3", "1"), ({}, {}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(50, 5), "3": _usage7(95, 5)})
+        assert self._poll(h).human() == (
+            "[1/3] b@example.com 5h 50/90% -> a@example.com"
+        )
+
+    def test_poll_line_says_when_the_wave_ends_instead(self, temp_home):
+        h = self._harness(temp_home, ("2", "3"), ({}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(50, 5), "3": _usage7(95, 5)})
+        assert self._poll(h).human() == "[1/2] b@example.com 5h 50/90% -> end"
+
+    def test_poll_line_before_the_wave_reaches_its_head(self, temp_home):
+        h = self._harness(temp_home, ("2", "3"), ({}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        poll = [e for e in h.events if isinstance(e, PollEvent)][0]
+        assert poll.human() == "a@example.com 5h 5/90% -> b@example.com"
+
+    def test_poll_line_off_the_route_points_back_at_its_element(
+        self, temp_home,
+    ):
+        h = self._harness(temp_home, ("2", "3"), ({}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.make_live("a@example.com", 1)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        poll = [e for e in h.events if isinstance(e, PollEvent)][1]
+        assert poll.human() == "a@example.com 5h 5/90% -> b@example.com"
+        assert h.active_number() == 2  # and the tick took it back
+
+
+class TestParseSequenceElement:
+    def test_a_bare_account_has_no_bars(self):
+        assert parse_sequence_element("2") == ("2", {})
+
+    def test_both_windows(self):
+        assert parse_sequence_element("work/5h100/7d90") == (
+            "work", {"5h": 100.0, "7d": 90.0},
+        )
+
+    def test_window_is_case_insensitive_and_pct_may_be_fractional(self):
+        assert parse_sequence_element("a@example.com/7D92.5") == (
+            "a@example.com", {"7d": 92.5},
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "message"),
+        [
+            ("/5h90", "name the account"),
+            ("1/90", "not a window bar"),
+            ("1/5h", "not a window bar"),
+            ("1/1h90", "not a window bar"),
+            ("1/5h90/5h95", "given twice"),
+            ("1/5h101", "between 1 and 100"),
+            ("1/7d0", "between 1 and 100"),
+        ],
+    )
+    def test_malformed_elements_are_refused(self, text, message):
+        with pytest.raises(ValueError, match=message):
+            parse_sequence_element(text)
+
+    def test_label_renders_the_chain_as_declared(self):
+        assert sequence_label(
+            ("1", "2", "1"), ({"5h": 100.0}, {}, {"5h": 99.5, "7d": 80.0}),
+        ) == "1/5h100 → 2 → 1/5h99.5/7d80"
 
 
 class TestPerWindowThresholds:

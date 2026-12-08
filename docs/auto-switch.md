@@ -11,6 +11,29 @@ Set with `--strategy`, or `cswap config set autoswitch.strategy`.
 - `consume-first` proactively keeps you on the account whose **weekly window resets soonest** — use-it-or-lose-it — switching to a sooner-resetting account (with room to spare) even below the threshold, so perishable weekly quota isn't wasted.
 - `priority-consume-first` follows your own ranking first (see *Account priority tiers* below), then the soonest weekly reset within a tier.
 
+## Scripted wave (`--seq`)
+
+`cswap auto --seq 2 3 1` walks a chain you declare instead of letting a strategy pick targets. Elements are slot numbers, aliases or emails, resolved before the first tick (an unknown one is an error). The switch lines still decide *when* to leave an element; the chain decides *where* to go:
+
+- **Start.** The wave goes to the first element even when the account in use still has room — the chain is the whole route. If the head is already spent it starts at the first element with room.
+- **Leaving and skipping.** An element is left once any of its windows reaches its line. An element already at or over its lines when its turn comes (or quarantined) is skipped, not waited for, so a wave finishes rather than stalls. A target whose token turns out to be dead falls through to the next element.
+- **End.** The last element is the end of the route: the run exits as soon as it is active, and also when every element ahead is spent. Repeat an account to visit it again: `--seq 2 3 2 3 1`, or `--seq 1 2 1` to come back to the first one.
+- **The login moving under it.** A Claude Code session that outlived a switch, a manual `/login` or `cswap switch` can move the login. The wave judges its own element, not the account the config now names: moved onto a later element, it takes that as its next step; moved anywhere else, it switches back to its element, or on from it if that element is spent.
+- **Not used:** the ranking, the hysteresis margin, the no-return rule, the cooldown and the all-exhausted wait. They exist to make an automatic choice safe; a wave's order was chosen by hand. Usage it cannot read counts as room: the wave holds on its element rather than guess.
+- **Freshness.** A tick that would move reads the chain's other accounts again before deciding, as `consume-first` does before it commits; holding ticks keep every account on its normal polling plan.
+
+**Per-element bars.** `/5h<pct>` and `/7d<pct>` (1–100, wider than the settings range, since 100 rides a window to its end and a low bar keeps a window in reserve) after an element give it lines of its own: the 5h bar replaces that account's threshold (global or per-account) for the 5-hour window, the 7d bar replaces the weekly line for the 7-day and `--model` windows. A window left unnamed keeps the line it would otherwise have. They belong to the element, not the account, so `--seq 1/5h50 2 1/5h100` leaves account 1 at half its 5h window the first time and rides it out the second, and `2/7d90` as the last element is landed on only while 2's week is under 90%.
+
+**Flags.** `--threshold`, `--weekly-threshold` and per-account thresholds are the defaults the element bars override. `--seq` cannot be combined with `--once` (the position lives in the running process) or `--strategy` (nothing is left for it to choose); a configured `autoswitch.strategy` is ignored during a wave. API-key accounts cannot be elements: they have no usage windows to leave them on. `--dry-run` reports the switches it would make without making them.
+
+**Output.** Each tick prints one line: the wave step, the active account's alias (or email), the window nearest its own line as used/line, and the element the wave goes to next (`end` where it stops):
+
+```
+13:35:14  [1/2] work 5h 22/90% -> home
+```
+
+The step is left out while the active account is not the wave's element. A hold is not printed again under it; `--json` keeps every event (see [JSON output](json-output.md#cswap-auto---json)).
+
 ## Cooldown and hysteresis
 
 A cooldown (default 5 min) and a hysteresis margin stop it flip-flopping near the threshold: a proactive switch only lands on an account that's below the threshold *and* better than the current one by the margin — a candidate that clears the margin is always taken, but two accounts hovering at the line never ping-pong. When every account is already over its switch lines, it moves to the one with the most quota left before a limit (the lowest usage on its fullest window, whatever line that window carries) under `best`, `weekly-first` and `consume-first` alike, once that account has twice the current one's remaining quota or 3 points more than it, whichever is less. When every account is exhausted it keeps checking on a bounded slow cadence, waking sooner for an imminent reset. `priority-consume-first` does neither: it holds rather than land on an account over its lines (see [Account priority tiers](#account-priority-tiers)).

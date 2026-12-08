@@ -1287,6 +1287,8 @@ Examples:
   cswap auto --threshold 80        # switch earlier
   cswap auto --weekly-threshold 97 # let the weekly window run higher before switching
   cswap auto --model Fable         # also switch when the Fable weekly limit is hit
+  cswap auto --seq 2 3 1           # one scripted wave: 2, then 3, then 1, then exit
+  cswap auto --seq 1/5h100 2/7d90  # ride 1's 5h to the end, land on 2 only below 7d 90%
   cswap auto --json                # one JSON event per line (for scripts)
   cswap auto --once; echo $?       # single tick, outcome in exit code
   cswap auto --dry-run             # log decisions, never actually switch
@@ -1369,6 +1371,21 @@ Defaults live in settings.json in the backup root; flags override them.
         ),
     )
     parser.add_argument(
+        "--seq",
+        nargs="+",
+        metavar="ACCOUNT",
+        default=None,
+        help=(
+            "Run one scripted wave: start on the first of these accounts, "
+            "leave each when it reaches its switch line, skip one already "
+            "spent, and exit once the last one is active. Numbers, aliases or "
+            "emails; repeat an account to visit it twice (e.g. '1 2 1'). Give "
+            "an element its own bars with '/5h<pct>' and '/7d<pct>' (1-100), "
+            "e.g. '1/5h100 2/7d90': they beat every configured line for that "
+            "element only. Cannot be combined with --once or --strategy"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Evaluate and report, but never switch or write state",
@@ -1379,8 +1396,24 @@ Defaults live in settings.json in the backup root; flags override them.
         help="Enable debug logging",
     )
     args = parser.parse_args(argv)
+    if args.seq and args.once:
+        parser.error(
+            "--seq cannot be combined with --once: a wave's position lives in "
+            "the running process, so a single tick has nowhere to keep it"
+        )
+    if args.seq and args.strategy:
+        parser.error(
+            "--seq cannot be combined with --strategy: the chain decides where "
+            "a wave goes, so there is nothing for a strategy to choose"
+        )
 
-    from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
+    from claude_swap.autoswitch import (
+        AutoSwitchEngine,
+        AutoSwitchEvent,
+        parse_sequence_element,
+        pct_label,
+        sequence_label,
+    )
     from claude_swap.paths import get_claude_settings_path
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import (
@@ -1389,10 +1422,19 @@ Defaults live in settings.json in the backup root; flags override them.
         merged_with_cli,
     )
 
+    seq_elements: list[tuple[str, dict[str, float]]] = []
+    for item in args.seq or ():
+        try:
+            seq_elements.append(parse_sequence_element(item))
+        except ValueError as e:
+            parser.error(f"--seq {e}")
+
     def jsonl_emit(event: AutoSwitchEvent) -> None:
         print(json.dumps(event.to_json()), flush=True)
 
     def human_emit(event: AutoSwitchEvent) -> None:
+        if getattr(event, "in_poll_line", False):
+            return
         stamp = _time.strftime("%H:%M:%S")
         line = event.human()
         if event.kind == "switch":
@@ -1411,11 +1453,38 @@ Defaults live in settings.json in the backup root; flags override them.
                 sys.exit(1)
 
         settings = merged_with_cli(load_settings(switcher.backup_dir), args)
+
+        sequence: tuple[str, ...] | None = None
+        sequence_bars: tuple[dict[str, float], ...] | None = None
+        if seq_elements:
+            # Resolved before the first tick: a typo in a wave must fail
+            # loudly, not silently shorten it. Repeats are kept — naming an
+            # account twice is how a wave visits it twice.
+            sequence = tuple(
+                switcher.resolve_account(account)[0]
+                for account, _bars in seq_elements
+            )
+            sequence_bars = tuple(bars for _account, bars in seq_elements)
+            api_key = [
+                num for num in dict.fromkeys(sequence)
+                if switcher.account_kind_for(num) == "api_key"
+            ]
+            if api_key:
+                raise ConfigError(
+                    f"--seq: Account-{api_key[0]} is an API-key account; it has "
+                    "no usage windows for a wave to leave it on"
+                )
+
         engine = AutoSwitchEngine(
             switcher,
             settings,
             jsonl_emit if args.json else human_emit,
             dry_run=args.dry_run,
+            **(
+                {"sequence": sequence, "sequence_bars": sequence_bars}
+                if sequence
+                else {}
+            ),
         )
 
         if args.once:
@@ -1429,9 +1498,14 @@ Defaults live in settings.json in the backup root; flags override them.
                 if settings.weekly_threshold is not None
                 else ""
             )
+            mode = (
+                f"Auto-switch wave {sequence_label(sequence, sequence_bars or ())}"
+                if sequence
+                else "Auto-switch running"
+            )
             print(
                 dimmed(
-                    f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
+                    f"{mode}: threshold {pct_label(settings.threshold)}%"
                     f"{weekly}, every {settings.interval_seconds:.0f}s"
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )

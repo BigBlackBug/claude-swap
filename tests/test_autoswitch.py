@@ -27,7 +27,9 @@ from claude_swap.autoswitch import (
     SwitchEvent,
     TickOutcome,
     UnquarantineEvent,
+    parse_sequence_element,
     pct_label,
+    sequence_label,
 )
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import FetchRecord, UsageEntry
@@ -8031,3 +8033,631 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+class TestSequenceWave:
+    """`cswap auto --seq 2 3 1` — a scripted wave.
+
+    Thresholds still decide WHEN to leave; the chain decides WHERE to go, and
+    the run has a finite job: walk the chain once and exit on its last
+    element. Everything the
+    usage-aware strategies do to pick a target — headroom ranking, the
+    hysteresis margin, the no-return bar — is deliberately absent, because the
+    order was declared by hand.
+    """
+
+    def _harness(self, temp_home: Path, chain=("2", "3", "1"), **kwargs):
+        h = EngineHarness(temp_home, **kwargs)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("a@example.com", 1)
+        h.engine = h._make_engine(sequence=chain)
+        return h
+
+    def test_the_chain_declares_where_the_wave_starts(self, temp_home):
+        """Account 1 has plenty of room, but the chain starts at 2 — so the
+        wave's first act is to go there: the chain is the whole route."""
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_a_wave_holds_while_the_active_account_has_room(self, temp_home):
+        h = self._harness(temp_home)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(50, 50), "3": _usage7(5, 5),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+
+    def test_an_element_over_its_bar_is_skipped(self, temp_home):
+        """A wave should finish, not stall on one spent account: 3 is already
+        past its bar when its turn comes, so the chain moves on to 1."""
+        h = self._harness(temp_home)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(99, 99),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+
+    def test_the_account_just_left_can_be_the_next_element(self, temp_home):
+        """The no-return bar exists to stop two accounts trading places on
+        their own. Here the order is a script, so barring the account we just
+        left would silently eat the element that names it."""
+        h = self._harness(temp_home, chain=("2", "1", "3"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.active_number() == 2      # anchored, having left 1
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1      # straight back to the account we left
+
+    def test_landing_on_the_last_element_ends_the_wave(self, temp_home):
+        """`--seq 1 2` switched onto 2: that is the end of the route. The run
+        used to stay up watching 2 until it was spent too, then hop back to
+        the head — a job nobody asked for, and a process left hanging."""
+        h = self._harness(temp_home, chain=("2", "3"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.engine._seq_done is False  # on the head, 3 still to go
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.engine._seq_done is True
+        finished = [
+            e for e in h.events
+            if isinstance(e, NoSwitchEvent) and e.reason == "sequence-finished"
+        ]
+        assert len(finished) == 1
+        assert "Account-3" in finished[0].detail
+
+    def test_run_loop_returns_once_the_last_element_is_active(self, temp_home):
+        h = self._harness(temp_home, chain=("2",))
+        usage = {"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)}
+        entries = {num: _entry_for(v, h.clock.now) for num, v in usage.items()}
+        with patch.object(
+            h.switcher, "usage_entries_by_account", return_value=entries
+        ):
+            # No stop() anywhere: returning at all is the assertion.
+            assert h.engine.run_loop() == 0
+        assert h.active_number() == 2
+
+    def test_a_one_element_chain_already_active_is_done_at_once(
+        self, temp_home,
+    ):
+        h = self._harness(temp_home, chain=("1",))
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert h.engine._seq_done is True
+
+    def test_a_chain_ending_on_its_head_comes_back_to_it(self, temp_home):
+        """Coming back is spelled out, not implied: `2 3 2`."""
+        h = self._harness(temp_home, chain=("2", "3", "2"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5)})
+        assert h.active_number() == 3
+        assert h.engine._seq_done is False
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(95, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert h.engine._seq_done is True
+
+    def test_nothing_ahead_with_room_ends_the_wave_in_place(self, temp_home):
+        """Every element ahead is spent: waiting for one to recover could take
+        a week, and hopping back onto a spent head would hand over a dead
+        session — so the wave ends where it stands."""
+        h = self._harness(temp_home, chain=("2", "3", "1"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        outcome = h.tick_with_usage({
+            "1": _usage7(99, 99), "2": _usage7(95, 5), "3": _usage7(99, 99),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+        assert h.engine._seq_done is True
+
+    def test_a_repeated_element_is_visited_twice(self, temp_home):
+        """Repeating an account is how you ask for another pass over it."""
+        h = self._harness(temp_home, chain=("2", "3", "2", "3"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5)})
+        assert h.active_number() == 3
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(95, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert h.engine.sequence_position == 2
+        assert h.engine._seq_done is False  # the third element, not the finish
+
+    # -- the login moved under the wave -----------------------------------
+    #
+    # `(active)` is read from ~/.claude.json alone, and a Claude Code
+    # session that outlived a switch rewrites it. Measured: a wave on step
+    # 1/2 (Account-2, 81%) saw the config drift onto Account-1, read its 96%
+    # as step 1 being spent, and burned step 2.
+
+    def test_an_outside_move_off_the_chain_goes_back_to_our_element(
+        self, temp_home,
+    ):
+        h = self._harness(temp_home, chain=("2", "3"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.active_number() == 2
+        h.make_live("a@example.com", 1)          # the drift
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 96), "2": _usage7(81, 16), "3": _usage7(5, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2            # back, not on to 3
+        assert h.engine.sequence_position == 0   # step 1 is still ours
+
+    def test_an_outside_move_goes_back_even_from_an_account_with_room(
+        self, temp_home,
+    ):
+        """The foreign account's usage is not the wave's business either
+        way — the initial anchoring leaves a roomy account for the same
+        reason."""
+        h = self._harness(temp_home, chain=("2", "3"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.make_live("a@example.com", 1)
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(50, 50), "3": _usage7(5, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_an_outside_move_moves_on_when_our_element_is_spent(
+        self, temp_home,
+    ):
+        """Going back onto a spent element would hand over a dead session:
+        it is then OUR element that is over its bar, and the wave advances
+        from it exactly as it would have without the drift."""
+        h = self._harness(temp_home, chain=("2", "3"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.make_live("a@example.com", 1)
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.engine.sequence_position == 1
+
+    def test_an_outside_move_onto_a_later_element_is_adopted(self, temp_home):
+        """Moved forward along the chain by hand: that IS the wave's next
+        step, so take the position rather than dragging the login back."""
+        h = self._harness(temp_home, chain=("2", "3", "1"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.make_live("c@example.com", 3)
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(50, 50),
+        })
+        assert outcome is TickOutcome.NO_ACTION  # holding on 3, not back to 2
+        assert h.engine.sequence_position == 1
+        # ...and when 3 is spent, the wave goes on to its last step.
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(95, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+        assert h.engine._seq_done is True
+
+    def test_an_outside_move_onto_the_last_element_ends_the_wave(
+        self, temp_home,
+    ):
+        h = self._harness(temp_home, chain=("2", "3"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.make_live("c@example.com", 3)
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(50, 50),
+        })
+        assert outcome is TickOutcome.NO_ACTION  # no drag back to 2
+        assert h.engine.sequence_position == 1
+        assert h.engine._seq_done is True
+
+    def test_going_back_to_a_repeated_element_keeps_the_position(
+        self, temp_home,
+    ):
+        """In `2 3 2` the return to 2 is step 1 resumed, not step 3 reached —
+        reading it as the later copy would silently skip 3."""
+        h = self._harness(temp_home, chain=("2", "3", "2"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.make_live("a@example.com", 1)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(50, 50), "3": _usage7(5, 5)})
+        assert h.active_number() == 2
+        assert h.engine.sequence_position == 0
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+
+class TestSequenceElementBars:
+    """`cswap auto --seq 2/5h100 3/7d90` — bars written on the chain itself.
+
+    They belong to the ELEMENT, not the account: the same account can be left
+    early on one pass and ridden out on another, and an element's bars also
+    decide whether it is worth landing on when its turn comes.
+    """
+
+    def _harness(self, temp_home: Path, chain, bars, **kwargs):
+        h = EngineHarness(temp_home, **kwargs)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("a@example.com", 1)
+        h.engine = h._make_engine(sequence=chain, sequence_bars=bars)
+        return h
+
+    def _poll(self, h) -> PollEvent:
+        return [e for e in h.events if isinstance(e, PollEvent)][-1]
+
+    def test_an_element_bar_beats_the_shared_threshold(self, temp_home):
+        """`2/5h100`: 95% would leave on the shared 90, the element rides on
+        until its 5h window is spent."""
+        h = self._harness(temp_home, ("2", "3"), ({"5h": 100.0}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.NO_ACTION
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(100, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.engine._seq_done is True
+
+    def test_an_unnamed_window_keeps_the_shared_bar(self, temp_home):
+        h = self._harness(temp_home, ("2", "3"), ({"5h": 100.0}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 91), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_an_element_bar_beats_the_accounts_settings_override(
+        self, temp_home,
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("b@example.com", 2)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["2"]["threshold"] = 60.0
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        h.engine = h._make_engine(
+            sequence=("2", "1"), sequence_bars=({"5h": 80.0}, {}),
+        )
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(70, 5),
+        }) is TickOutcome.NO_ACTION
+
+    def test_a_last_element_over_its_own_bar_is_not_landed_on(
+        self, temp_home,
+    ):
+        """`3/7d50` with 3's week 60% gone: landing there would hand over an
+        account the user said to spare, so the wave ends where it stands."""
+        h = self._harness(temp_home, ("2", "3"), ({}, {"7d": 50.0}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 60),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+        assert h.engine._seq_done is True
+
+    def test_the_same_account_is_read_on_each_elements_bars(self, temp_home):
+        """`2/5h50 3 2/5h100`: 2 is left at 60% the first time and taken
+        back at that same 60% the second."""
+        h = self._harness(
+            temp_home, ("2", "3", "2"), ({"5h": 50.0}, {}, {"5h": 100.0}),
+        )
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(95, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert h.engine.sequence_position == 2
+        assert h.engine._seq_done is True
+
+    def test_a_landing_is_credited_to_the_element_aimed_at(self, temp_home):
+        """`3 2/5h50 2/5h100` with 2 at 60%: the first copy of 2 is spent and
+        skipped, the second is the target. Crediting the landing to the first
+        copy would put the wave one step short of its end."""
+        h = self._harness(
+            temp_home, ("3", "2", "2"), ({}, {"5h": 50.0}, {"5h": 100.0}),
+        )
+        h.make_live("c@example.com", 3)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(95, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert h.engine.sequence_position == 2
+        assert h.engine._seq_done is True
+
+    def test_the_same_account_next_in_line_is_stepped_onto_in_place(
+        self, temp_home,
+    ):
+        """`2/5h50 2/5h100 3`: when 2 passes 50 the next element is 2 again —
+        the account already active. That is a step, not a switch."""
+        h = self._harness(
+            temp_home, ("2", "2", "3"), ({"5h": 50.0}, {"5h": 100.0}, {}),
+        )
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.events.clear()
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(60, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+        assert h.engine.sequence_position == 1
+        assert not any(isinstance(e, SwitchEvent) for e in h.events)
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(100, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.engine._seq_done is True
+
+    def test_bars_must_match_the_chain(self, temp_home):
+        h = EngineHarness(temp_home)
+        with pytest.raises(ValueError):
+            h._make_engine(sequence=("1", "2"), sequence_bars=({},))
+
+    # -- the poll line ------------------------------------------------------
+
+    def test_poll_line_shows_step_bar_and_next_element(self, temp_home):
+        """`--seq 2/5h100 3`: the bar shown is the element's own."""
+        h = self._harness(temp_home, ("2", "3"), ({"5h": 100.0}, {}))
+        h.switcher.set_alias("2", "work")
+        h.switcher.set_alias("3", "home")
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(22, 5), "3": _usage7(5, 5)})
+        assert self._poll(h).human() == "[1/2] work 5h 22/100% -> home"
+        payload = self._poll(h).to_json()
+        assert payload["barsPct"] == {"5h": 100.0, "7d": 90.0}
+        assert payload["wave"] == {
+            "step": 1, "of": 2,
+            "next": {"number": 3, "email": "c@example.com", "alias": "home"},
+        }
+
+    def test_poll_line_names_the_element_the_wave_would_really_take(
+        self, temp_home,
+    ):
+        """3 is already spent, so the wave would go straight on to 1."""
+        h = self._harness(temp_home, ("2", "3", "1"), ({}, {}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(50, 5), "3": _usage7(95, 5)})
+        assert self._poll(h).human() == (
+            "[1/3] b@example.com 5h 50/90% -> a@example.com"
+        )
+
+    def test_poll_line_says_when_the_wave_ends_instead(self, temp_home):
+        h = self._harness(temp_home, ("2", "3"), ({}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(50, 5), "3": _usage7(95, 5)})
+        assert self._poll(h).human() == "[1/2] b@example.com 5h 50/90% -> end"
+
+    def test_poll_line_before_the_wave_reaches_its_head(self, temp_home):
+        h = self._harness(temp_home, ("2", "3"), ({}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        poll = [e for e in h.events if isinstance(e, PollEvent)][0]
+        assert poll.human() == "a@example.com 5h 5/90% -> b@example.com"
+
+    def test_poll_line_off_the_route_points_back_at_its_element(
+        self, temp_home,
+    ):
+        h = self._harness(temp_home, ("2", "3"), ({}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.make_live("a@example.com", 1)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        poll = [e for e in h.events if isinstance(e, PollEvent)][1]
+        assert poll.human() == "a@example.com 5h 5/90% -> b@example.com"
+        assert h.active_number() == 2  # and the tick took it back
+
+
+class TestParseSequenceElement:
+    def test_a_bare_account_has_no_bars(self):
+        assert parse_sequence_element("2") == ("2", {})
+
+    def test_both_windows(self):
+        assert parse_sequence_element("work/5h100/7d90") == (
+            "work", {"5h": 100.0, "7d": 90.0},
+        )
+
+    def test_window_is_case_insensitive_and_pct_may_be_fractional(self):
+        assert parse_sequence_element("a@example.com/7D92.5") == (
+            "a@example.com", {"7d": 92.5},
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "message"),
+        [
+            ("/5h90", "name the account"),
+            ("1/90", "not a window bar"),
+            ("1/5h", "not a window bar"),
+            ("1/1h90", "not a window bar"),
+            ("1/5h90/5h95", "given twice"),
+            ("1/5h101", "between 1 and 100"),
+            ("1/7d0", "between 1 and 100"),
+        ],
+    )
+    def test_malformed_elements_are_refused(self, text, message):
+        with pytest.raises(ValueError, match=message):
+            parse_sequence_element(text)
+
+    def test_label_renders_the_chain_as_declared(self):
+        assert sequence_label(
+            ("1", "2", "1"), ({"5h": 100.0}, {}, {"5h": 99.5, "7d": 80.0}),
+        ) == "1/5h100 → 2 → 1/5h99.5/7d80"
+
+
+class TestSequenceOnUpstreamLines:
+    """How a ``--seq`` element's bars sit on the configured lines: the 5h bar
+    stands in for the account's threshold, the 7d bar for the weekly line
+    (7d and per-model windows), and an unnamed window keeps its line."""
+
+    def _harness(self, temp_home: Path, chain, bars=None, **kwargs):
+        h = EngineHarness(temp_home, **kwargs)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("a@example.com", 1)
+        h.engine = h._make_engine(sequence=chain, sequence_bars=bars)
+        return h
+
+    def _poll(self, h) -> PollEvent:
+        return [e for e in h.events if isinstance(e, PollEvent)][-1]
+
+    def test_a_5h_bar_leaves_the_weekly_line_in_place(self, temp_home):
+        h = self._harness(
+            temp_home, ("2", "3"), ({"5h": 100.0}, {}), weekly_threshold=97.0,
+        )
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 95), "3": _usage7(5, 5),
+        }) is TickOutcome.NO_ACTION
+        assert self._poll(h).to_json()["barsPct"] == {"5h": 100.0, "7d": 97.0}
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 97), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_7d_bar_beats_the_weekly_line(self, temp_home):
+        h = self._harness(
+            temp_home, ("2", "3"), ({"7d": 80.0}, {}), weekly_threshold=97.0,
+        )
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(5, 85), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_7d_bar_reaches_the_per_model_windows(self, temp_home):
+        h = self._harness(temp_home, ("2", "3"), ({"7d": 50.0}, {}), model="Fable")
+        h.tick_with_usage({
+            "1": _model_usage(5, 5), "2": _model_usage(5, 5), "3": _model_usage(5, 5),
+        })
+        assert h.tick_with_usage({
+            "1": _model_usage(5, 5), "2": _model_usage(5, 60), "3": _model_usage(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_an_element_bar_may_sit_below_the_settings_floor(self, temp_home):
+        """Settings refuse a threshold under 40; an element's bar is a
+        one-run script and keeps the 1-100 range."""
+        h = self._harness(temp_home, ("2", "3"), ({"5h": 10.0}, {}))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(12, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_global_threshold_is_the_default_under_element_bars(
+        self, temp_home,
+    ):
+        h = self._harness(temp_home, ("2", "3"), threshold=60.0)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(61, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_spent_head_is_skipped_at_the_start(self, temp_home):
+        """The wave starts at the first element with room, not on a spent
+        head it would leave again on the next tick."""
+        h = self._harness(temp_home, ("2", "3"))
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.engine._seq_done is True
+
+    def test_a_chain_spent_from_the_start_ends_without_a_switch(self, temp_home):
+        h = self._harness(temp_home, ("2", "3"))
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(99, 5),
+        }) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert h.engine._seq_done is True
+
+    def test_a_quarantined_element_counts_as_spent(self, temp_home):
+        h = self._harness(temp_home, ("2", "3", "1"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.engine._quarantine("3", "c@example.com", "invalid_grant")
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+
+    def test_a_move_refreshes_the_chain_before_deciding(self, temp_home):
+        """The step that leaves an element reads the chain's other accounts
+        anew, as the consume-first commit does — a disabled one too, which
+        the escalation that reads switch candidates leaves out. A disabled
+        account stays a valid explicit target, as for `cswap switch`."""
+        h = self._harness(temp_home, ("2", "3"))
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["3"]["disabled"] = True
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        usage = {"1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5)}
+        entries = {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+        with patch.object(
+            h.switcher, "usage_entries_by_account", return_value=entries,
+        ) as fetch:
+            assert h.engine.tick() is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert {"3"} <= set().union(
+            *(c.kwargs.get("fetch") or set() for c in fetch.call_args_list)
+        )
+
+    def test_a_wave_ignores_the_cooldown(self, temp_home):
+        """The cooldown keeps an automatic choice from flapping; a wave's
+        moves are declared, and the anchoring switch right after a manual
+        one is the point of it."""
+        h = self._harness(temp_home, ("2", "3"), cooldown_seconds=3600.0)
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_holding_tick_is_one_line_for_a_person(self, temp_home):
+        """The hold repeats what the poll line says, so a human renderer
+        skips it; the JSON keeps it, without the flag."""
+        h = self._harness(temp_home, ("2", "3"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        h.events.clear()
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(50, 5), "3": _usage7(5, 5)})
+        hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert [e.reason for e in hold] == ["below-threshold"]
+        assert hold[0].in_poll_line is True
+        assert "in_poll_line" not in hold[0].to_json()
+        assert "inPollLine" not in hold[0].to_json()
+
+    def test_outside_a_wave_the_poll_event_is_unchanged(self, harness):
+        harness.tick_with_usage({
+            "1": _usage7(50, 5), "2": _usage7(5, 5), "3": _usage7(5, 5),
+        })
+        poll = [e for e in harness.events if isinstance(e, PollEvent)][-1]
+        payload = poll.to_json()
+        assert not {"alias", "barsPct", "wave"} & set(payload)
+        assert poll.human().startswith("Account-1 (a@example.com): 5h 50% used")
+        hold = [e for e in harness.events if isinstance(e, NoSwitchEvent)]
+        assert hold and hold[0].in_poll_line is False
+
+    def test_a_sequence_needs_elements(self, temp_home):
+        h = EngineHarness(temp_home)
+        with pytest.raises(ValueError):
+            h._make_engine(sequence=())

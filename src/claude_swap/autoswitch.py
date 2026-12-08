@@ -32,6 +32,10 @@ a 429 that keeps the active account's usage from being refreshed, the engine
 instead leaves only for an account it has just measured with room to spare
 (``_active_reading_blind``).
 
+A scripted wave (``cswap auto --seq``, the ``sequence`` argument) keeps the
+switch lines but replaces the choice of target with a declared chain; see
+``AutoSwitchEngine._wave_tick``.
+
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
 read-modify-write under a dedicated file lock.
@@ -44,6 +48,7 @@ import json
 import logging
 import math
 import random
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -283,6 +288,16 @@ class PollEvent(AutoSwitchEvent):
     # only when set. Every pct above stays RAW: the lines are applied where
     # the engine compares, never to the numbers it logs.
     weekly_threshold: float | None = None
+    # Wave mode only (`cswap auto --seq`), additive fields, emitted only when
+    # set. ``alias``: the active account's alias ("" without one). ``bars``:
+    # window → the line the active account is judged by this tick, a ``--seq``
+    # element's own bars applied. ``wave``: {"step": 1-based chain position,
+    # or None while the active account is not the wave's element; "of":
+    # chain length; "next": the element the wave goes to next (account ref
+    # plus "alias"), or None when the wave ends instead}.
+    alias: str = ""
+    bars: dict[str, float] = field(default_factory=dict)
+    wave: dict | None = None
 
     def _fields(self) -> dict:
         fields = {
@@ -296,6 +311,12 @@ class PollEvent(AutoSwitchEvent):
             fields["windowsPct"] = self.windows
         if self.weekly_threshold is not None:
             fields["weeklyThreshold"] = self.weekly_threshold
+        if self.alias:
+            fields["alias"] = self.alias
+        if self.bars:
+            fields["barsPct"] = self.bars
+        if self.wave is not None:
+            fields["wave"] = self.wave
         return fields
 
     def _describe(self, num: str) -> str:
@@ -311,6 +332,8 @@ class PollEvent(AutoSwitchEvent):
     def human(self) -> str:
         if self.active is None:
             return "poll: no active account"
+        if self.wave is not None:
+            return self._wave_line()
         num = self.active.get("number")
         h = self.headroom.get(str(num))
         line = self.threshold
@@ -342,6 +365,43 @@ class PollEvent(AutoSwitchEvent):
             f"Account-{num} ({self.active.get('email')}): {used} "
             f"(switch at {pct_label(line)}%){tail}"
         )
+
+    def _wave_line(self) -> str:
+        """``[1/2] work 5h 22/90% -> home``: the wave step, the active account,
+        the window nearest its own line as used/line, and where the wave goes
+        next (``end`` when it stops here). One account and one number per
+        tick, because that is what a person watching a wave waits on; every
+        other account's numbers stay in the JSON."""
+        assert self.active is not None and self.wave is not None
+        num = str(self.active.get("number"))
+        parts = []
+        if self.wave.get("step") is not None:
+            parts.append(f"[{self.wave['step']}/{self.wave.get('of')}]")
+        parts.append(_display_name(self.alias, self.active))
+        wins = self.windows.get(num)
+        if wins:
+            label, pct, line = min(
+                (
+                    (label, pct, self.bars.get(label, self.threshold))
+                    for label, pct in wins.items()
+                ),
+                key=lambda w: w[2] - w[1],
+            )
+            # Floored: 89.6% must not read as "90/90%" on a tick that holds.
+            parts.append(f"{label} {math.floor(pct)}/{pct_label(line)}%")
+        else:
+            err = self.fetch_errors.get(num)
+            parts.append(f"usage unknown ({err})" if err else "usage unknown")
+        nxt = self.wave.get("next")
+        parts.append(
+            "-> " + (_display_name(nxt.get("alias", ""), nxt) if nxt else "end")
+        )
+        return " ".join(parts)
+
+
+def _display_name(alias: str, ref: dict) -> str:
+    """What a person calls an account: its alias, else its email."""
+    return alias or ref.get("email") or f"Account-{ref.get('number')}"
 
 
 @dataclass(frozen=True)
@@ -382,6 +442,11 @@ class NoSwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "no-switch"
     reason: str
     detail: str = ""
+    # True when the poll line printed just before already says all this
+    # event does (a wave holding on its element). Human renderers skip it so
+    # a quiet tick reads as one line; ``--json`` keeps the event. Not a JSON
+    # field.
+    in_poll_line: bool = field(default=False, compare=False)
 
     def _fields(self) -> dict:
         return {"reason": self.reason, "detail": self.detail}
@@ -492,6 +557,11 @@ class TickOutcome(enum.Enum):
     BLOCKED = 3  # wanted to switch but no viable target / all exhausted
 
 
+# What a target gate returns to pass over one target and try the next
+# (`AutoSwitchEngine._activate_first`).
+SKIP_TARGET = object()
+
+
 # Quarantine state persisted fingerprints from a local refresh-token-only
 # helper; oauth.credential_fingerprint is identical for refresh-token creds.
 # Setup-token quarantines stored None where the shared helper now yields a
@@ -513,6 +583,61 @@ def _window_pcts(
     return {
         name: pct for name, pct, _ in oauth.relevant_windows(usage, models)
     }
+
+
+# One window bar of a `--seq` element: `5h100`, `7d90`, `7d92.5`.
+_SEQ_BAR_RE = re.compile(r"^(5h|7d)(\d+(?:\.\d+)?)$", re.IGNORECASE)
+# Wider than the settings bounds (threshold 40, weekly 50, both up to 99.9) on
+# purpose: a wave is a script written for one run, so both ends mean
+# something there — 100 rides a window until it is spent, and a low bar keeps
+# most of a window in reserve.
+SEQ_BAR_MIN = 1.0
+SEQ_BAR_MAX = 100.0
+
+
+def parse_sequence_element(text: str) -> tuple[str, dict[str, float]]:
+    """Split one ``--seq`` element into ``(account, bars)``.
+
+    ``2`` is ``("2", {})``; ``work/5h100/7d90`` is
+    ``("work", {"5h": 100.0, "7d": 90.0})``. ``/`` cannot occur in a slot
+    number, an alias or an email, so the first one ends the account part.
+
+    Raises ``ValueError`` with a message fit for the command line.
+    """
+    account, *specs = text.split("/")
+    if not account.strip():
+        raise ValueError(f"'{text}': name the account before '/'")
+    bars: dict[str, float] = {}
+    for spec in specs:
+        match = _SEQ_BAR_RE.match(spec.strip())
+        if match is None:
+            raise ValueError(
+                f"'{text}': '{spec}' is not a window bar — use 5h<pct> or "
+                f"7d<pct>, e.g. {account}/5h100"
+            )
+        window, pct = match.group(1).lower(), float(match.group(2))
+        if window in bars:
+            raise ValueError(f"'{text}': the {window} bar is given twice")
+        if not SEQ_BAR_MIN <= pct <= SEQ_BAR_MAX:
+            raise ValueError(
+                f"'{text}': the {window} bar must be between "
+                f"{pct_label(SEQ_BAR_MIN)} and {pct_label(SEQ_BAR_MAX)}"
+            )
+        bars[window] = pct
+    return account.strip(), bars
+
+
+def sequence_label(
+    chain: Sequence[str], bars: Sequence[dict[str, float]] = ()
+) -> str:
+    """A chain as it was declared: ``1/5h100 → 2/7d90``."""
+    return " → ".join(
+        num + "".join(
+            f"/{window}{pct_label(pct)}"
+            for window, pct in (bars[pos] if pos < len(bars) else {}).items()
+        )
+        for pos, num in enumerate(chain)
+    )
 
 
 # Reset math moved to poll_policy with the cadence numbers; aliased for the
@@ -747,9 +872,40 @@ class AutoSwitchEngine:
         dry_run: bool = False,
         state_path: Path | None = None,
         clock: Callable[[], float] = time.time,
+        sequence: Sequence[str] | None = None,
+        sequence_bars: Sequence[dict[str, float]] | None = None,
     ):
         self.switcher = switcher
         self.settings = settings
+        # Scripted wave (`cswap auto --seq 2 3 1`): the caller declares the
+        # order, the switch lines still decide when to leave. The position
+        # lives here and nowhere else — not in settings.json, not in the
+        # state file — because the wave belongs to this process: stop it and
+        # the wave is over. See `_wave_tick`.
+        self._sequence: tuple[str, ...] | None = (
+            tuple(sequence) if sequence is not None else None
+        )
+        # One dict of window bars per chain element (`--seq 1/5h100 2/7d90`).
+        # They belong to the ELEMENT, not the account — `1/5h50 2 1/5h100`
+        # leaves 1 early the first time round and rides it out the second.
+        self._seq_bars: tuple[dict[str, float], ...] = (
+            tuple(dict(b) for b in sequence_bars)
+            if sequence_bars is not None
+            else tuple({} for _ in self._sequence or ())
+        )
+        if self._sequence is not None and (
+            not self._sequence or len(self._seq_bars) != len(self._sequence)
+        ):
+            raise ValueError("a sequence needs elements, and one bars entry each")
+        # Index of the element the wave stands on; -1 until it reaches one.
+        self._seq_pos = -1
+        # Account → chain position for this tick's targets, so a landing is
+        # credited to the element aimed at. Searching the chain for the
+        # account would find its first copy, which per-element bars may have
+        # just skipped as spent.
+        self._seq_landing: dict[str, int] = {}
+        # Set once the wave has nothing left to do; `run_loop` returns.
+        self._seq_done = False
         # Model(s) whose per-model weekly limit also binds the switch decision
         # (empty = account-wide 5h/7d only). ``settings.model`` is a comma-
         # separated list ("Fable", "Opus,Sonnet", "all"); parse once here and
@@ -1209,33 +1365,24 @@ class AutoSwitchEngine:
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
         self._refresh_poll_policy_inputs(thresholds)
+        if self._sequence is not None:
+            return self._wave_tick(
+                current, active_ref, quarantined, thresholds, settings
+            )
         entries, usage, headroom = self._collect_scheduled_usage(
             current,
             quarantined,
             threshold=thresholds[current],
             weekly_threshold=settings.weekly_threshold,
         )
+        # The active account's own line: the number the CLI and TUI render as
+        # "the threshold" must be the one the departure gate below actually
+        # used, or the UI contradicts the engine.
         self._emit(
-            PollEvent(
-                active=active_ref,
-                headroom=headroom,
-                # The active account's own line: the number the CLI and TUI
-                # render as "the threshold" must be the one the departure
-                # gate below actually used, or the UI contradicts the engine.
+            self._poll_event(
+                active_ref, entries, usage, headroom,
                 threshold=thresholds[current],
                 weekly_threshold=settings.weekly_threshold,
-                fetch_errors={
-                    num: entry.last_error
-                    for num, entry in entries.items()
-                    if usage.get(num) is None and entry.last_error
-                },
-                windows={
-                    num: pcts
-                    for num, value in usage.items()
-                    if (pcts := _window_pcts(
-                        value if isinstance(value, dict) else None, self._models
-                    ))
-                },
             )
         )
 
@@ -1727,38 +1874,74 @@ class AutoSwitchEngine:
                 scale=settings.threshold,
             ),
         )
+
+        def stale_target(num: str) -> TickOutcome | object | None:
+            """The phase-2 freshness gate: None to go on with ``num``,
+            ``SKIP_TARGET`` to try the next one, an outcome to end the tick."""
+            if not (
+                trigger == "consume-first"
+                or (priority_mode and num in oauth_candidates)
+            ):
+                return None
+            # The phase-2 refetch is best-effort: the collector refuses
+            # accounts in failure backoff or claimed by a concurrent poller,
+            # which then serve their stored entries. Consume-first is
+            # opportunistic, not an escape — never act on stale data or slide
+            # to a worse-ranked target; hold and retry next tick. Priority
+            # rotation also requires fresh target data for escapes, but an
+            # unusable active account must not be stranded by one stale
+            # candidate when a lower-ranked fresh target can take over.
+            entry = entries.get(num)
+            if entry is not None and entry.fresh(self.clock()):
+                return None
+            self._emit(
+                NoSwitchEvent(
+                    reason="stale-usage",
+                    detail=(
+                        f"account {num} usage could not be refreshed "
+                        "this tick (backoff or a concurrent poller); "
+                        "retrying"
+                    ),
+                )
+            )
+            if priority_mode and not priority_active_ready:
+                return SKIP_TARGET
+            return TickOutcome.NO_ACTION
+
+        return self._activate_first(
+            ordered, trigger, left_snapshot, gate=stale_target
+        )[0]
+
+    def _activate_first(
+        self,
+        ordered: Sequence[str],
+        trigger: str,
+        left_snapshot: tuple[float | None, float],
+        *,
+        gate: Callable[[str], TickOutcome | object | None] | None = None,
+    ) -> tuple[TickOutcome, str | None]:
+        """Freshen and switch onto the first of ``ordered`` that can take
+        the login, as ``(outcome, account it landed on or None)``.
+
+        A target whose token is dead or belongs to someone else is
+        quarantined and the next one tried; one a live session or a
+        systemic refusal holds is skipped. ``gate`` runs before each target:
+        None goes on, ``SKIP_TARGET`` tries the next one, any other outcome
+        ends the tick with it.
+        """
         transient_failure = False
         systemic = ""
         for num in ordered:
             email = self.switcher.account_email(num)
-            if trigger == "consume-first" or (priority_mode and num in oauth_candidates):
-                # The phase-2 refetch is best-effort: the collector refuses
-                # accounts in failure backoff or claimed by a concurrent
-                # poller, which then serve their stored entries. Consume-first
-                # is opportunistic, not an escape — never act on stale data
-                # or slide to a worse-ranked target; hold and retry next tick.
-                # Priority rotation also requires fresh target data for escapes,
-                # but an unusable active account must not be stranded by one
-                # stale candidate when a lower-ranked fresh target can take over.
-                entry = entries.get(num)
-                if entry is None or not entry.fresh(self.clock()):
-                    self._emit(
-                        NoSwitchEvent(
-                            reason="stale-usage",
-                            detail=(
-                                f"account {num} usage could not be refreshed "
-                                "this tick (backoff or a concurrent poller); "
-                                "retrying"
-                            ),
-                        )
-                    )
-                    if priority_mode and not priority_active_ready:
-                        continue
-                    return TickOutcome.NO_ACTION
+            verdict = gate(num) if gate is not None else None
+            if verdict is SKIP_TARGET:
+                continue
+            if verdict is not None:
+                return verdict, None
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot)
+                return self._perform(num, email, trigger, left_snapshot), num
             status = self._freshen_target(num, email)
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different
@@ -1789,7 +1972,7 @@ class AutoSwitchEngine:
                 continue
             if status in ("skip-live-session", "skip-live-login"):
                 continue
-            return self._perform(num, email, trigger, left_snapshot)
+            return self._perform(num, email, trigger, left_snapshot), num
 
         if systemic or transient_failure:
             self._emit(
@@ -1800,9 +1983,367 @@ class AutoSwitchEngine:
                     transient=True,
                 )
             )
-            return TickOutcome.ERROR
+            return TickOutcome.ERROR, None
         self._emit(NoSwitchEvent(reason="no-viable-target"))
-        return TickOutcome.BLOCKED
+        return TickOutcome.BLOCKED, None
+
+    def _poll_event(
+        self,
+        active_ref: dict,
+        entries: dict[str, UsageEntry],
+        usage: dict[str, dict | str | None],
+        headroom: dict[str, float | None],
+        *,
+        threshold: float,
+        weekly_threshold: float | None,
+        **wave_fields,
+    ) -> PollEvent:
+        """This tick's census as a PollEvent. ``wave_fields`` are the
+        wave-only ``alias``/``bars``/``wave`` (see PollEvent)."""
+        return PollEvent(
+            active=active_ref,
+            headroom=headroom,
+            threshold=threshold,
+            weekly_threshold=weekly_threshold,
+            fetch_errors={
+                num: entry.last_error
+                for num, entry in entries.items()
+                if usage.get(num) is None and entry.last_error
+            },
+            windows={
+                num: pcts
+                for num, value in usage.items()
+                if (pcts := _window_pcts(
+                    value if isinstance(value, dict) else None, self._models
+                ))
+            },
+            **wave_fields,
+        )
+
+    # -- scripted wave (`cswap auto --seq`) -----------------------------------
+
+    @property
+    def sequence(self) -> tuple[str, ...] | None:
+        """The chain this run walks, or None outside wave mode."""
+        return self._sequence
+
+    @property
+    def sequence_position(self) -> int:
+        """Index of the chain element the wave stands on; -1 before it has
+        reached one."""
+        return self._seq_pos
+
+    def _wave_tick(
+        self,
+        current: str,
+        active_ref: dict,
+        quarantined: set[str],
+        thresholds: ThresholdMap,
+        settings: AutoSwitchSettings,
+    ) -> TickOutcome:
+        """One tick of a scripted wave.
+
+        The switch lines still answer "should we move?"; the chain answers
+        "where to?". So none of the selection rules the strategies apply to
+        make an automatic choice safe takes part: no headroom ranking, no
+        hysteresis margin, no no-return bar (it would eat the element naming
+        the account just left), no cooldown, no all-exhausted wait. The run
+        has a finite job — walk the chain once — and ends there.
+
+        Each element is judged on its own lines (``_element_lines``). Usage
+        the tick cannot read counts as "not spent": the active element holds
+        rather than guessing, and a target is tried, a dead token falling
+        through to the next one on ``_activate_first``. A quarantined target
+        counts as spent.
+
+        Moving is rare and imminent, so a tick that would move (or end the
+        wave) first refreshes the chain's other accounts and decides again on
+        those readings — the same reasoning as the consume-first two-phase
+        commit. Holding ticks keep every account on its own poll plan.
+        """
+        chain = self._sequence
+        assert chain is not None
+        lines = [
+            self._element_lines(pos, thresholds, settings)
+            for pos in range(len(chain))
+        ]
+        pos = self._position_of(current)
+        own = (
+            lines[pos] if pos >= 0
+            else self._account_lines(current, thresholds, settings)
+        )
+        entries, usage, headroom = self._collect_scheduled_usage(
+            current, quarantined, threshold=own[0], weekly_threshold=own[1]
+        )
+
+        def spent_now() -> list[bool]:
+            return [
+                (chain[p] != current and chain[p] in quarantined)
+                or self._over_lines(usage.get(chain[p]), lines[p])
+                for p in range(len(chain))
+            ]
+
+        spent = spent_now()
+        targets, verdict = self._wave_step(current, spent)
+        if verdict not in ("holding", "finished"):
+            others = {n for n in chain if n != current and n not in quarantined}
+            if others:
+                fresh = self.switcher.usage_entries_by_account(fetch=others)
+                entries = {**entries, **fresh}
+                usage = {
+                    num: entry.decision_value() for num, entry in entries.items()
+                }
+                headroom = _headroom_by_account(usage, self._models)
+                spent = spent_now()
+                targets, verdict = self._wave_step(current, spent)
+
+        pos = self._position_of(current)
+        own = (
+            lines[pos] if pos >= 0
+            else self._account_lines(current, thresholds, settings)
+        )
+        self._emit(
+            self._poll_event(
+                active_ref, entries, usage, headroom,
+                threshold=own[0],
+                weekly_threshold=settings.weekly_threshold,
+                alias=self.switcher.account_alias(current),
+                bars=self._window_lines(usage.get(current), own),
+                wave=self._wave_view(current, spent),
+            )
+        )
+        # A wave neither fails over nor idles: its job is to be on its
+        # element, so these counters have nothing to count here.
+        self._unhealthy_ticks = 0
+        self._idle_hold_since = None
+        if verdict:
+            done = verdict in ("finished", "exhausted")
+            if done:
+                self._seq_done = True
+            self._emit(
+                NoSwitchEvent(
+                    reason="sequence-finished" if done else "below-threshold",
+                    detail=self._wave_detail(verdict, current),
+                    in_poll_line=not done,
+                )
+            )
+            return TickOutcome.NO_ACTION
+
+        left_snapshot = (
+            headroom.get(current),
+            _binding_recovery_ts(
+                usage.get(current),
+                self._models,
+                self.clock(),
+                threshold=own[0],
+                weekly_threshold=own[1],
+                scale=settings.threshold,
+            ),
+        )
+        outcome, landed = self._activate_first(targets, "sequence", left_snapshot)
+        return self._wave_landed(landed, outcome)
+
+    @staticmethod
+    def _account_lines(
+        num: str, thresholds: ThresholdMap, settings: AutoSwitchSettings
+    ) -> tuple[float, float]:
+        """``(5h line, weekly line)`` an account is judged by outside any
+        element: its effective threshold, and the weekly line where one is
+        configured (the threshold where not)."""
+        line = thresholds[num]
+        weekly = settings.weekly_threshold
+        return line, (weekly if weekly is not None else line)
+
+    def _element_lines(
+        self, pos: int, thresholds: ThresholdMap, settings: AutoSwitchSettings
+    ) -> tuple[float, float]:
+        """The lines chain element ``pos`` is left at: its own ``5h`` bar in
+        place of the account's threshold, its own ``7d`` bar in place of the
+        weekly line (7d and per-model windows). A window the element leaves
+        unnamed keeps the line it would otherwise have."""
+        assert self._sequence is not None
+        five, weekly = self._account_lines(self._sequence[pos], thresholds, settings)
+        bars = self._seq_bars[pos]
+        return bars.get("5h", five), bars.get("7d", weekly)
+
+    def _over_lines(
+        self, value: dict | str | None, lines: tuple[float, float]
+    ) -> bool:
+        """Whether any window is at or over its line; False when none is
+        readable."""
+        binding = binding_window(
+            oauth.relevant_windows(
+                value if isinstance(value, dict) else None, self._models
+            ),
+            lines[0],
+            lines[1],
+        )
+        return binding is not None and binding.over
+
+    def _window_lines(
+        self, value: dict | str | None, lines: tuple[float, float]
+    ) -> dict[str, float]:
+        """Window → line under ``lines``, for the windows the account reports
+        (5h and 7d when it reports none)."""
+        labels = list(_window_pcts(
+            value if isinstance(value, dict) else None, self._models
+        )) or [oauth.FIVE_HOUR_LABEL, "7d"]
+        return {label: window_line(label, *lines) for label in labels}
+
+    def _position_of(self, current: str) -> int:
+        """The chain element the active account stands for, or -1.
+
+        Read-only, so the poll line and the step agree on where the wave is.
+        Before the wave reaches an element only the head counts. After, its
+        own element counts, or the earliest LATER copy of the account (a move
+        forward by hand is the wave's next step); an element already walked
+        does not.
+        """
+        assert self._sequence is not None
+        chain = self._sequence
+        if self._seq_pos < 0:
+            return 0 if current == chain[0] else -1
+        if current == chain[self._seq_pos]:
+            return self._seq_pos
+        return next(
+            (p for p in range(self._seq_pos + 1, len(chain)) if chain[p] == current),
+            -1,
+        )
+
+    def _aim(self, positions: list[int]) -> list[str]:
+        """This tick's targets in order, remembering which element each is."""
+        assert self._sequence is not None
+        self._seq_landing = {}
+        for pos in positions:
+            self._seq_landing.setdefault(self._sequence[pos], pos)
+        return list(self._seq_landing)
+
+    def _wave_step(
+        self, current: str, spent: list[bool]
+    ) -> tuple[list[str], str]:
+        """This tick's targets, as ``(accounts, verdict)``.
+
+        ``verdict`` is "" when the accounts are worth switching to, else why
+        the wave does nothing: "holding" (its element has room), "finished"
+        (it stands on the last element) or "exhausted" (nothing ahead has
+        room). Several targets come back at once, in chain order, so one
+        whose token turns out to be dead falls through to the next.
+
+        - Before the wave stands anywhere it starts at the head, even when
+          the account in use still has room: the chain is the whole route.
+        - An element over its lines when its turn comes is skipped, not
+          waited for: a wave should finish, not stall on one spent account.
+        - The last element is the end of the route. Coming back to an
+          account is spelled out by naming it last (``1 2 1``).
+        - Something outside the wave can move the login (a Claude Code
+          session that outlived a switch rewriting ``~/.claude.json``, a
+          manual ``/login`` or ``cswap switch``). The lines are read on the
+          wave's element, not on the account the config now names: moved onto
+          a later element, the wave takes that as its next step; moved
+          anywhere else, it switches back to its element, or on from it if
+          that element is spent.
+        """
+        assert self._sequence is not None
+        chain = self._sequence
+        last = len(chain) - 1
+        pos = self._position_of(current)
+        if pos >= 0 and pos != self._seq_pos:
+            # Standing on the head, or moved forward by hand: take it.
+            self._seq_pos = pos
+            if pos == last:
+                return [], "finished"
+        elif pos < 0 and self._seq_pos >= 0 and not spent[self._seq_pos]:
+            # Moved off our element, which still has room: back to it.
+            return self._aim([self._seq_pos]), ""
+        if self._seq_pos >= 0 and not spent[self._seq_pos]:
+            return [], "holding"
+        ahead: list[int] = []
+        for later in range(self._seq_pos + 1, len(chain)):
+            if spent[later]:
+                continue
+            if chain[later] == current:
+                # The account already in use, under another element's bars
+                # (``1/5h50 1/5h100``). First in line: step onto it without a
+                # switch. Behind other targets: stop the list there, so a dead
+                # token ahead cannot land the wave past an element it skipped.
+                if ahead:
+                    break
+                self._seq_pos = later
+                return [], ("finished" if later == last else "holding")
+            ahead.append(later)
+        if ahead:
+            return self._aim(ahead), ""
+        # Everything ahead is spent. Waiting for one to recover could take a
+        # week; the wave has done what it could and ends where it stands.
+        return [], "exhausted"
+
+    def _wave_landed(self, num: str | None, outcome: TickOutcome) -> TickOutcome:
+        """Move the wave to the element a switch landed on."""
+        assert self._sequence is not None
+        if outcome is not TickOutcome.SWITCHED or num is None:
+            return outcome
+        pos = self._seq_landing.get(num)
+        if pos is None or pos == self._seq_pos:
+            # Back on our own element after an outside move: the position
+            # stands. In ``2 3 2`` the return to 2 is step 1 resumed, and
+            # reading it as the later copy would silently skip 3.
+            return outcome
+        self._seq_pos = pos
+        if pos == len(self._sequence) - 1:
+            self._seq_done = True
+            self._emit(
+                NoSwitchEvent(
+                    reason="sequence-finished",
+                    detail=self._wave_detail("finished", num),
+                )
+            )
+        return outcome
+
+    def _wave_detail(self, verdict: str, current: str) -> str:
+        """The line under a wave's NoSwitchEvent."""
+        assert self._sequence is not None
+        chain = sequence_label(self._sequence, self._seq_bars)
+        if verdict == "finished":
+            return f"chain {chain} complete; wave ends on Account-{current}"
+        if verdict == "exhausted":
+            return (
+                f"chain {chain}: nothing ahead has room; "
+                f"wave ends on Account-{current}"
+            )
+        step = f"{self._seq_pos + 1}/{len(self._sequence)}"
+        return f"chain {chain}, at step {step}; Account-{current} still has room"
+
+    def _wave_view(self, current: str, spent: list[bool]) -> dict:
+        """The poll line's ``wave`` field: where the active account stands
+        on the chain and where the wave goes next, skipping spent elements
+        as ``_wave_step`` does."""
+        assert self._sequence is not None
+        chain = self._sequence
+        pos = self._position_of(current)
+
+        def next_live(after: int) -> int | None:
+            return next(
+                (p for p in range(after + 1, len(chain)) if not spent[p]), None
+            )
+
+        if pos >= 0:
+            step, nxt = pos + 1, next_live(pos)
+        elif self._seq_pos >= 0 and not spent[self._seq_pos]:
+            step, nxt = None, self._seq_pos  # off our element: back to it
+        else:
+            step, nxt = None, next_live(self._seq_pos)
+        return {
+            "step": step,
+            "of": len(chain),
+            "next": None if nxt is None else self._labelled_ref(chain[nxt]),
+        }
+
+    def _labelled_ref(self, num: str) -> dict:
+        """An account ref with its alias, for lines a person reads."""
+        return {
+            **_ref(num, self.switcher.account_email(num)),
+            "alias": self.switcher.account_alias(num),
+        }
 
     def _no_return_account(
         self,
@@ -3051,6 +3592,9 @@ class AutoSwitchEngine:
                     ErrorEvent(message=f"{type(e).__name__}: {e}", transient=True)
                 )
                 outcome = TickOutcome.ERROR
+            if self._seq_done:
+                # The wave walked its chain: a finite job, done.
+                return 0
             delay = self._next_delay(outcome)
             if delay > self.settings.interval_seconds * 1.5:
                 until = datetime.now(timezone.utc) + timedelta(seconds=delay)

@@ -1810,11 +1810,14 @@ class TestAutoCommand:
         tick_outcome = None  # set per test (TickOutcome)
 
         def __init__(self, switcher, settings, on_event, *, dry_run=False,
-                     state_path=None, clock=None):
+                     state_path=None, clock=None, sequence=None,
+                     sequence_bars=None):
             self.switcher = switcher
             self.settings = settings
             self.on_event = on_event
             self.dry_run = dry_run
+            self.sequence = sequence
+            self.sequence_bars = sequence_bars
             type(self).instances.append(self)
 
         def tick(self):
@@ -1989,6 +1992,134 @@ class TestAutoCommand:
             payload = json.loads(line)
             assert payload["event"] == "no-switch"
             assert payload["schemaVersion"] == 1
+
+    # -- --seq ------------------------------------------------------------
+
+    def _run_seq(self, argv: list[str], temp_home, *, kinds=None):
+        """Run with ``resolve_account`` mapping aliases onto slots and
+        ``account_kind_for`` answering from ``kinds`` (oauth by default)."""
+        aliases = {"work": "1", "home": "2"}
+        with patch.object(
+            ClaudeAccountSwitcher, "resolve_account",
+            side_effect=lambda ident: (aliases.get(ident, ident), "", ""),
+        ), patch.object(
+            ClaudeAccountSwitcher, "account_kind_for",
+            side_effect=lambda num: (kinds or {}).get(num, "oauth"),
+        ):
+            return self._run(argv, temp_home)
+
+    def test_seq_cannot_ride_with_once(self, temp_home, capsys):
+        """A wave's position lives in the running process, so a single tick
+        has nowhere to keep it."""
+        assert self._run(["--seq", "1", "2", "--once"], temp_home) == 2
+        assert "--seq cannot be combined with --once" in capsys.readouterr().err
+        assert not self.FakeEngine.instances
+
+    def test_seq_cannot_ride_with_a_strategy(self, temp_home, capsys):
+        assert self._run(["--seq", "1", "2", "--strategy", "best"], temp_home) == 2
+        assert "--seq cannot be combined with --strategy" in capsys.readouterr().err
+
+    def test_an_unknown_account_in_seq_fails_before_the_wave_starts(
+        self, temp_home, capsys
+    ):
+        """A typo in a wave must fail loudly, not silently shorten it."""
+        assert self._run(["--seq", "nope@example.com"], temp_home) == 1
+        assert not self.FakeEngine.instances
+
+    def test_seq_bars_reach_the_engine_per_element(self, temp_home, capsys):
+        """Aliases resolve like everywhere else; the bars ride alongside, one
+        dict per element, so a repeated account keeps each pass's own."""
+        assert self._run_seq(
+            ["--seq", "work/5h100", "2/7d90", "1"], temp_home,
+        ) == 0
+        engine = self.FakeEngine.instances[-1]
+        assert engine.sequence == ("1", "2", "1")
+        assert engine.sequence_bars == ({"5h": 100.0}, {"7d": 90.0}, {})
+        assert "Auto-switch wave 1/5h100 → 2/7d90 → 1" in capsys.readouterr().out
+
+    def test_global_lines_still_reach_a_wave(self, temp_home):
+        """--threshold and --weekly-threshold are the defaults an element's
+        own bars override."""
+        assert self._run_seq(
+            ["--seq", "1", "2", "--threshold", "80", "--weekly-threshold", "95"],
+            temp_home,
+        ) == 0
+        engine = self.FakeEngine.instances[-1]
+        assert (engine.settings.threshold, engine.settings.weekly_threshold) == (
+            80.0, 95.0,
+        )
+
+    def test_without_seq_the_engine_gets_no_sequence(self, temp_home):
+        assert self._run([], temp_home) == 0
+        assert self.FakeEngine.instances[-1].sequence is None
+
+    def test_a_malformed_seq_bar_fails_before_anything_runs(
+        self, temp_home, capsys
+    ):
+        assert self._run(["--seq", "1/90"], temp_home) == 2
+        assert "not a window bar" in capsys.readouterr().err
+        assert not self.FakeEngine.instances
+
+    def test_an_api_key_account_cannot_be_a_wave_element(self, temp_home, capsys):
+        assert self._run_seq(
+            ["--seq", "1", "2"], temp_home, kinds={"2": "api_key"},
+        ) == 1
+        assert "Account-2 is an API-key account" in capsys.readouterr().err
+        assert not self.FakeEngine.instances
+
+    def test_a_wave_tick_is_one_human_line(self, temp_home, capsys):
+        """The hold repeats the poll line, so it is left out of human
+        output; other reasons still print."""
+        from claude_swap.autoswitch import NoSwitchEvent, PollEvent
+
+        class EmittingEngine(self.FakeEngine):
+            def run_loop(self):
+                self.on_event(PollEvent(
+                    active={"number": 1, "email": "a@example.com"},
+                    headroom={"1": 78.0},
+                    threshold=90.0,
+                    windows={"1": {"5h": 22.4, "7d": 3.0}},
+                    alias="work",
+                    bars={"5h": 90.0, "7d": 90.0},
+                    wave={
+                        "step": 1, "of": 2,
+                        "next": {"number": 2, "email": "b@example.com", "alias": "home"},
+                    },
+                ))
+                self.on_event(NoSwitchEvent(
+                    reason="below-threshold", in_poll_line=True,
+                ))
+                self.on_event(NoSwitchEvent(reason="stale-usage"))
+                return 0
+
+        with patch("claude_swap.autoswitch.AutoSwitchEngine", EmittingEngine), \
+             patch.object(
+                 ClaudeAccountSwitcher, "resolve_account",
+                 side_effect=lambda ident: (ident, "", ""),
+             ), \
+             patch.object(
+                 ClaudeAccountSwitcher, "account_kind_for", return_value="oauth",
+             ), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "auto", "--seq", "1", "2"]):
+            with pytest.raises(SystemExit):
+                cli.main()
+        out = capsys.readouterr().out
+        assert "[1/2] work 5h 22/90% -> home" in out
+        assert "below-threshold" not in out
+        assert "no switch: stale-usage" in out
+
+    def test_auto_help_documents_seq_with_single_percent_signs(
+        self, temp_home, capsys
+    ):
+        with patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "auto", "--help"]):
+            with pytest.raises(SystemExit):
+                cli.main()
+        out = capsys.readouterr().out
+        assert "--seq" in out
+        assert "below 7d 90%" in out
+        assert "%%" not in out
 
     def test_unknown_flag_errors(self, temp_home, capsys):
         with patch.object(sys, "argv", ["claude-swap", "auto", "--bogus"]):

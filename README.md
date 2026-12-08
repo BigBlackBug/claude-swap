@@ -95,6 +95,7 @@ cswap auto --threshold 80            # switch earlier
 cswap auto --weekly-threshold 97     # let the weekly window run higher before switching
 cswap auto --model Fable             # also switch when the Fable weekly limit is hit
 cswap auto --strategy weekly-first   # spend the soonest-expiring weekly quota first
+cswap auto --seq 2 3 1               # one scripted wave: you give the order, then it exits
 cswap auto --once                    # single check-and-switch, for cron/scripts
 cswap auto --dry-run                 # log what it would do, never switch
 ```
@@ -120,6 +121,8 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 - `cswap disable <num|email>` holds an account out of rotation: auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies skip it until `cswap enable` puts it back. It keeps its login and is still a valid explicit `cswap switch <num|email>` target.
 - `cswap threshold <num|email> <pct>` gives one account its own switch-away line (40–99.9) in place of the global one.
 - `cswap priority <num|email> <tier>` ranks accounts for `priority-consume-first`: higher tiers (0–1000, default 0) are used first. The other strategies ignore tiers.
+
+**Scripted wave** (`--seq`): walks the accounts in the order you give, leaving each at its switch line, then exits; see [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#scripted-wave---seq).
 
 **Good to know**
 

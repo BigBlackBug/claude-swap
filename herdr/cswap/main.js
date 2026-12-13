@@ -17,6 +17,13 @@ const zoom = () => Number(settings()?.zoom) || 1;
 /** The pressed element's top left, in the window's pixels like every event position. */
 const corner = ({ position, local_position: at }) => ({ x: position.x - (at?.x ?? 0), y: position.y - (at?.y ?? 0) });
 
+const widthOf = (name) => WIDTH[name === "loading" ? store.prefs().mini ? "mini" : "full" : name] ?? FORM;
+
+// Reloading the mod while a panel is open leaves it with a `store` of its own, which the button can't reach.
+// The window's id outlives the reload, so the new button closes that window.
+const OPEN = "cswap.panel";
+const opened = (id) => { store.panel = id; if ((shared(OPEN) ?? null) !== id) setShared(OPEN, id); };
+
 /** What the panel shows now. */
 function face() {
   if (store.phase === "missing" || store.phase === "old") return store.busy === "install" ? "installing" : "install";
@@ -32,15 +39,29 @@ function open(width, { from = null, replaces = null } = {}) {
   const at = a ? { x: Math.max(8 * z, a.x + a.width - width * z), y: a.y + a.height + 12 * z } : undefined;
   store.open = true;
   store.closing = false;
-  store.panel = openOverlay({ mod: "cswap", kind: "window", frame: "none", ...(at ? { at } : {}), props: { view: "panel", width, from, replaces } });
+  opened(openOverlay({ mod: "cswap", kind: "window", frame: "none", ...(at ? { at } : {}), props: { view: "panel", width, from, replaces } }));
+}
+
+function forget() {
+  if (shared(OPEN) === store.panel) opened(null); // Else a newer panel is already up.
+  store.panel = null;
+  store.open = store.closing = false;
+  store.changed();
 }
 
 function toggle(cx) {
   if (store.panel) {
+    const id = store.panel;
     store.closing = true;
-    return store.changed();
+    store.changed();
+    // The panel slides out and closes itself; one that can't hear this store is closed here.
+    return void cx.timer.after(500, () => {
+      if (store.panel !== id) return;
+      closeOverlay(id);
+      forget();
+    });
   }
-  open(WIDTH[face()] ?? FORM);
+  open(widthOf(face()));
   store.changed();
   cx.spawn(() => store.tick(true), { owner: null });
 }
@@ -65,14 +86,23 @@ export default class Cswap extends View {
     this.scroll = ScrollHandle.new();
     if (checking()) return;
     cx.spawn(async (cx) => { for (;;) { await store.next(); this.settle(cx); cx.notify(); } });
+    this.begin(cx);
     if (this.panel) {
-      cx.timer.after(16, (cx) => { this.shown = this.grown = this.ready = true; this.w = WIDTH[face()] ?? FORM; cx.notify(); });
+      cx.timer.after(16, (cx) => { this.shown = this.grown = this.ready = true; this.w = widthOf(face()); cx.notify(); });
       if (this.p.replaces) cx.timer.after(60, () => closeOverlay(this.p.replaces));
       return this.settle(cx);
     }
     cx.spawn(async (cx) => {
       for (;;) if (await nextCommand() === "toggle") toggle(cx);
     });
+    if (!store.panel && shared(OPEN)) {
+      closeOverlay(shared(OPEN));
+      opened(null);
+    }
+  }
+
+  /** Every copy keeps its store read; the store itself does nothing twice. */
+  begin(cx) {
     cx.timer.every(5000, (cx) => cx.spawn(() => store.tick(window()?.visible !== false), { owner: null }));
     if (store.started) return;
     store.started = true;
@@ -83,10 +113,7 @@ export default class Cswap extends View {
   }
 
   async close() {
-    if (!this.panel || store.panel !== this.p.overlay) return;
-    store.panel = null;
-    store.open = store.closing = false;
-    store.changed();
+    if (this.panel && store.panel === this.p.overlay) forget();
   }
 
   /** After the store changed: the right width, the right field, or the way out. */
@@ -97,7 +124,7 @@ export default class Cswap extends View {
       this.shown = false;
       return void cx.timer.after(moving() ? 150 : 0, () => closeOverlay(this.p.overlay));
     }
-    const now = face(), width = WIDTH[now] ?? FORM;
+    const now = face(), width = widthOf(now);
     if (now !== this.face) {
       this.face = now;
       this.menu = this.ask = this.drag = this.slide = null;
@@ -216,7 +243,7 @@ export default class Cswap extends View {
   // ---- the panel -------------------------------------------------------------
 
   drawPanel(t, cx) {
-    const now = this.face ?? face(), width = WIDTH[now] ?? FORM;
+    const now = this.face ?? face(), width = widthOf(now);
     const body = now === "mini" ? this.mini(t) : now === "full" ? this.full(t) : this.form(t, now);
     const tall = this.height === null ? null : Math.min(HEIGHT, this.height + 2);
     let card = v_flex().id("cswap-card").relative().left(this.p.width - this.w).w(this.w).top(this.shown ? 0 : -6).opacity(this.shown ? 1 : 0)

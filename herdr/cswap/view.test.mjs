@@ -107,6 +107,35 @@ test("the wider view opens a wider window in the same corner, and closes the nar
   assert.equal(world.opened.at(-1).props.width, 324);
 });
 
+test("a panel left by a reload of the mod is closed by the new button", async () => {
+  const { p } = await opened();
+  assert.equal(world.shared["cswap.panel"], "overlay-1");
+  const fresh = await bar(); // A new copy of the module, as after a reload.
+  assert.deepEqual([world.closed, world.shared["cswap.panel"]], [["overlay-1"], null]);
+  find(fresh.draw(), "cswap").on.on_click({}, fresh.cx);
+  assert.equal(world.opened.length, 2);
+  await p.view.close();
+  assert.equal(world.shared["cswap.panel"], "overlay-2");
+});
+
+test("a panel with a store of its own reads the accounts itself, at the width it has", async () => {
+  await opened();
+  ({ default: Cswap } = await import(`./main.js?${build += 1}`));
+  const orphan = await panel();
+  await flush();
+  assert.match(text(orphan.draw()), /acc1 5h 37%/);
+  assert.equal(world.opened.length, 1);
+});
+
+test("a panel that does not answer is closed by the button all the same", async () => {
+  const { b } = await opened();
+  find(b.draw(), "cswap").on.on_click({}, b.cx);
+  await b.cx.run();
+  assert.deepEqual(world.closed, ["overlay-1"]);
+  find(b.draw(), "cswap").on.on_click({}, b.cx);
+  assert.equal(world.opened.length, 2);
+});
+
 test("a name is typed in the row", async () => {
   const { p } = await opened({ mini: false });
   await p.press("name-2");

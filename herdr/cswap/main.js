@@ -104,12 +104,16 @@ export default class Cswap extends View {
   /** Every copy keeps its store read; the store itself does nothing twice. */
   begin(cx) {
     cx.timer.every(5000, (cx) => cx.spawn(() => store.tick(window()?.visible !== false), { owner: null }));
-    if (store.started) return;
-    store.started = true;
-    cx.spawn(async () => {
+    const start = (cx) => cx.spawn(async () => {
       await store.start();
-      if (store.phase === "missing") notify({ level: "info", title: "cswap is not installed", body: "Install it to switch Claude accounts here", action: { name: "cswap.toggle" } });
+      if (store.phase !== "missing" || store.told) return;
+      store.told = true;
+      notify({ level: "info", title: "cswap is not installed", body: "Install it to switch Claude accounts here", action: { name: "cswap.toggle" } });
     }, { owner: null });
+    if (!store.started) start(cx);
+    store.started = true;
+    // A reload can drop the copy that began the first read, and the read with it.
+    cx.timer.after(1500, (cx) => { if (store.phase === "loading") start(cx); });
   }
 
   async close() {

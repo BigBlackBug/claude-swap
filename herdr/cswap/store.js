@@ -25,7 +25,7 @@ export function createStore(host) {
     rows: [], listAt: 0, lim: core.limits(null), status: null, live: null,
     busy: "", loading: false, error: "", failed: "", tools: null, login: null, added: null, open: false,
   };
-  let bin = null, statusAt = 0, waiting = [], settled = false;
+  let bin = null, statusAt = 0, startAt = 0, readAt = 0, waiting = [], settled = false;
 
   const changed = () => { const all = waiting; waiting = []; for (const wake of all) wake(); };
   s.changed = changed;
@@ -56,6 +56,7 @@ export function createStore(host) {
 
   async function readList() {
     s.loading = true;
+    readAt = host.now();
     changed();
     try {
       const [list, config] = await Promise.all([cswap(["list", "--json"]), cswap(["config", "--json"])]);
@@ -81,12 +82,13 @@ export function createStore(host) {
   }
 
   s.refresh = async () => {
-    if (s.loading) return;
+    if (s.loading && host.now() - readAt < 120e3) return;
     await readStatus().catch(() => null);
     await readList();
   };
 
   s.start = async () => {
+    startAt = host.now();
     try {
       bin = (await sh(FIND)).stdout.trim().split("\n")[0] || null;
       const status = bin ? await readStatus() : null;
@@ -107,8 +109,9 @@ export function createStore(host) {
 
   /** From a timer: reads what is due. A hidden window reads nothing. */
   s.tick = async (visible) => {
-    if (!visible || s.loading || s.busy || s.phase === "loading") return;
     const now = host.now();
+    if (!visible || s.busy || (s.loading && now - readAt < 120e3)) return;
+    if (s.phase === "loading") return now - startAt < 5e3 ? undefined : s.start();
     if (now - s.listAt >= LIST_MS) return s.phase === "missing" || s.phase === "old" ? s.start() : s.refresh();
     if (s.phase !== "ready") return;
     const running = s.status?.running === true;

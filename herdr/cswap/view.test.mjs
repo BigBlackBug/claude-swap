@@ -127,6 +127,17 @@ test("a panel with a store of its own reads the accounts itself, at the width it
   assert.equal(world.opened.length, 1);
 });
 
+test("a first read that was dropped is begun again", async () => {
+  const exec = world.exec;
+  world.exec = () => new Promise(() => {}); // The copy that asked is gone, and so is the answer.
+  const { b } = await opened();
+  assert.doesNotMatch(text(b.draw()), /acc1/);
+  world.exec = exec;
+  await b.cx.run();
+  await flush();
+  assert.match(text(b.draw()), /acc1.*5h 37%/);
+});
+
 test("a panel that does not answer is closed by the button all the same", async () => {
   const { b } = await opened();
   find(b.draw(), "cswap").on.on_click({}, b.cx);

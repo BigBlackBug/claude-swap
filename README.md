@@ -96,6 +96,9 @@ cswap auto --weekly-threshold 97     # let the weekly window run higher before s
 cswap auto --model Fable             # also switch when the Fable weekly limit is hit
 cswap auto --strategy weekly-first   # spend the soonest-expiring weekly quota first
 cswap auto --seq 2 3 1               # one scripted wave: you give the order, then it exits
+cswap auto --status                  # is it running, and where is the wave
+cswap auto --stop                    # end the running loop
+cswap auto --resume                  # go on with a wave that was cut short
 cswap auto --once                    # single check-and-switch, for cron/scripts
 cswap auto --dry-run                 # log what it would do, never switch
 ```
@@ -319,6 +322,16 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 
 </details>
 
+## Herdr panel
+
+An account switcher for the [Herdr](https://herdr.dev) desktop app: a button in the top bar with the active account and its limit, and a panel for switching, sign-in, names, limits and waves. From a checkout of this repository:
+
+```bash
+herdr/install.sh
+```
+
+Then choose the new layout in Settings → Look. Details are in [docs/herdr.md](docs/herdr.md).
+
 ## Advanced
 
 ### Configuration
@@ -383,7 +396,7 @@ The input is `cswap list --json` output. Each row with `usageStatus: "ok"` is ma
 
 ### JSON output for scripting
 
-Add `--json` to `list`, `status`, or `switch` to emit a single machine-readable JSON object on stdout (human-readable notices go to stderr). Useful for scripting auto-swap and quota tracking.
+Add `--json` to `list`, `status`, or `switch` (and `login` or `auto`, described in [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md)) to emit a single machine-readable JSON object on stdout (human-readable notices go to stderr). Useful for scripting auto-swap and quota tracking.
 
 ```bash
 cswap list --json                   # all accounts with usage/quota

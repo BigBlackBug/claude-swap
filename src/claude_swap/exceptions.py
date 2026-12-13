@@ -37,6 +37,12 @@ class SwitchError(ClaudeSwitchError):
     pass
 
 
+class AutoSwitchRunningError(ClaudeSwitchError):
+    """Another process already runs the auto-switch loop."""
+
+    pass
+
+
 class SessionError(ClaudeSwitchError):
     """Error setting up or launching a session-mode profile."""
 

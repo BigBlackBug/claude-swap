@@ -63,6 +63,13 @@ closed, the null device or a file would therefore leave the sign-in waiting
 forever, so ``require_code_input`` refuses it before anything starts. A pipe
 is let through: a program at its other end can write the code.
 
+A frontend (``cswap login --json``) passes ``on_link`` and gets the other link,
+the one that comes back to Claude Code on ``localhost`` with no code to paste:
+``BROWSER`` names a script in the scratch directory that writes down the address
+it is given, and the frontend opens that where the right account can sign in.
+Claude Code then waits for the browser with its input closed (observed with
+Claude Code 2.1.346 on macOS).
+
 One sign-in runs at a time. The scratch directory has a fixed path, which
 fixes the name of its Keychain item, so a run that died half-way is cleaned
 up by the next one. A sign-in does not start until both are gone: the
@@ -80,6 +87,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -180,16 +189,23 @@ def run(
     email: str | None = None,
     sso: bool = False,
     open_browser: bool = False,
+    on_link: Callable[[str], None] | None = None,
 ) -> SignIn | None:
     """Run one sign-in and return what it stored; ``None`` when cancelled.
 
     ``open_browser`` lets Claude Code open the sign-in link itself. Without
-    it the person opens the printed link.
+    it the person opens the printed link. ``on_link`` gets the link that
+    finishes without a code, once, and nothing is printed or read.
 
     Raises:
         SignInError: Claude Code is missing, another sign-in is running, the
             sign-in failed, or it left no usable login behind.
     """
+    if on_link is not None and sys.platform == "win32":
+        raise SignInError(
+            "cswap login --json is not available on Windows. Run cswap login "
+            "in a terminal."
+        )
     claude_bin = shutil.which("claude")
     if not claude_bin:
         raise SignInError(
@@ -217,11 +233,15 @@ def run(
         if sys.stdout is not None:
             sys.stdout.flush()
         try:
-            returncode = subprocess.run(
-                sign_in_command(claude_bin, email, sso),
-                env=sign_in_env(scratch, open_browser),
-                cwd=scratch,
-            ).returncode
+            command = sign_in_command(claude_bin, email, sso)
+            if on_link is not None:
+                returncode = _run_handing_over_link(command, scratch, on_link)
+            else:
+                returncode = subprocess.run(
+                    command,
+                    env=sign_in_env(scratch, open_browser),
+                    cwd=scratch,
+                ).returncode
         except KeyboardInterrupt:
             return None
         if returncode != 0:
@@ -233,6 +253,48 @@ def run(
     finally:
         _remove_scratch(scratch)
         lock.release()
+
+
+def _run_handing_over_link(
+    command: list[str], scratch: Path, on_link: Callable[[str], None]
+) -> int:
+    """Run the sign-in with a stand-in browser and pass its link on."""
+    link_file = scratch / "link"
+    opener = scratch / "browser"
+    # It runs from the scratch directory or not: the paths follow its own name.
+    # The rename makes the link appear whole.
+    opener.write_text(
+        '#!/bin/sh\numask 077\n'
+        'printf %s "$1" > "$0.tmp" && mv "$0.tmp" "${0%/*}/link"\n',
+        encoding="utf-8",
+    )
+    opener.chmod(0o700)
+    env = sign_in_env(scratch)
+    env["BROWSER"] = str(opener)
+    child = subprocess.Popen(
+        command,
+        env=env,
+        cwd=scratch,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        handed_over = False
+        while (returncode := child.poll()) is None:
+            if not handed_over and link_file.exists():
+                on_link(link_file.read_text(encoding="utf-8"))
+                handed_over = True
+            time.sleep(0.1)
+        return returncode
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
 
 
 def _read_sign_in(scratch: Path) -> SignIn:

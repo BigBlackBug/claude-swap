@@ -1,0 +1,11 @@
+{
+  "title": "Claude accounts",
+  "place": "none",
+  "palette": [
+    {
+      "title": "Claude accounts",
+      "command": "cswap.toggle",
+      "words": "cswap switch login limits wave"
+    }
+  ]
+}

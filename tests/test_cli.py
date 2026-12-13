@@ -1353,12 +1353,59 @@ class TestCLICommands:
         assert excinfo.value.code == 2
         assert "--browser can only be used with 'login'" in capsys.readouterr().err
 
-    def test_login_does_not_take_json(self, capsys):
-        with patch.object(sys, "argv", ["claude-swap", "login", "--json"]):
+    @staticmethod
+    def _login_json(monkeypatch, capsys, login, *argv) -> list[dict]:
+        """Run `login --json` over a stand-in and return what it printed."""
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        monkeypatch.setattr("signal.signal", lambda *_: None)
+        monkeypatch.setattr(ClaudeAccountSwitcher, "login_account", login)
+        monkeypatch.setattr(
+            "claude_swap.update_check.check_for_update", lambda *a, **k: None
+        )
+        monkeypatch.setattr(sys, "argv", ["claude-swap", "login", "--json", *argv])
+        cli.main()
+        return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+    def test_login_json_prints_the_link_then_the_result(
+        self, temp_home: Path, monkeypatch, capsys
+    ):
+        def login(self, account, *, on_link, email, **options):
+            print("Open the link below")  # for a person: must not reach stdout
+            on_link("https://example.com/authorize")
+            return {"outcome": "added", "number": 3, "email": email}
+
+        events = self._login_json(
+            monkeypatch, capsys, login, "--email", "c@example.com"
+        )
+
+        assert events == [
+            {"schemaVersion": 1, "event": "link",
+             "url": "https://example.com/authorize"},
+            {"schemaVersion": 1, "event": "result", "outcome": "added",
+             "number": 3, "email": "c@example.com"},
+        ]
+
+    def test_login_json_ends_with_an_error_on_one_line(
+        self, temp_home: Path, monkeypatch, capsys
+    ):
+        from claude_swap.exceptions import SignInError
+
+        def login(self, account, **options):
+            raise SignInError("You signed in as another account")
+
+        with pytest.raises(SystemExit) as excinfo:
+            self._login_json(monkeypatch, capsys, login)
+        assert excinfo.value.code == 1
+        (line,) = capsys.readouterr().out.splitlines()
+        assert json.loads(line)["error"]["type"] == "SignInError"
+
+    def test_login_json_does_not_open_the_browser_itself(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "login", "--json", "--browser"]):
             with pytest.raises(SystemExit) as excinfo:
                 cli.main()
         assert excinfo.value.code == 2
-        assert "--json can only be used with" in capsys.readouterr().err
+        assert "--browser cannot be combined with --json" in capsys.readouterr().err
 
     def test_add_token_in_help(self):
         """The add-token subcommand and the still-visible --email modifier appear."""

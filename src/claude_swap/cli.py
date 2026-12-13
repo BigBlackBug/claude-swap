@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 from claude_swap import __version__, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
-from claude_swap.json_output import error_envelope
+from claude_swap.json_output import SCHEMA_VERSION, error_envelope
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
@@ -407,6 +407,42 @@ def _person_at_terminal(args: argparse.Namespace) -> bool:
         return sys.stdin.isatty() and sys.stderr.isatty()
     except (AttributeError, ValueError):  # a closed or replaced stream
         return False
+
+
+def _login_json(
+    switcher: ClaudeAccountSwitcher, account: str | None, options: dict
+) -> None:
+    """`cswap login --json`: one JSON object per line, the link first, then how
+    the sign-in ended. What the command says to a person is left out."""
+    import io
+    import signal
+
+    out = sys.stdout
+
+    def emit(event: dict) -> None:
+        print(json.dumps(event), file=out, flush=True)
+
+    def cancel(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    # A frontend cancels by ending this process; the sign-in and its scratch
+    # profile have to go with it.
+    signal.signal(signal.SIGTERM, cancel)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, cancel)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = switcher.login_account(
+                account,
+                on_link=lambda url: emit({
+                    "schemaVersion": SCHEMA_VERSION, "event": "link", "url": url,
+                }),
+                **options,
+            )
+    except ClaudeSwitchError as e:
+        emit(error_envelope(e))
+        sys.exit(1)
+    emit({"schemaVersion": SCHEMA_VERSION, "event": "result", **result})
 
 
 def _map_command(argv: list[str]) -> None:
@@ -1254,6 +1290,25 @@ def _priority_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
+def _auto_status_line(state: dict) -> str:
+    """`cswap auto --status` for a person."""
+    route = state.get("route") or []
+    names = " → ".join(
+        step.get("alias") or step.get("email") or "?" for step in route
+    )
+    where = f" at step {state['step']}/{len(route)}" if state.get("step") else ""
+    what = f"wave {names}" if route else "by limits"
+    status = state["status"]
+    if status == "idle":
+        return "Auto-switch is not running"
+    if status == "running":
+        return f"Auto-switch is running: {what}{where}"
+    line = f"Auto-switch is not running; the last run ({what}) {status}{where}"
+    if state["resumable"]:
+        line += ". Go on with: cswap auto --resume"
+    return line
+
+
 def _auto_command(argv: list[str]) -> None:
     """Handle `cswap auto [--once] [--json] [...]`.
 
@@ -1292,6 +1347,9 @@ Examples:
   cswap auto --json                # one JSON event per line (for scripts)
   cswap auto --once; echo $?       # single tick, outcome in exit code
   cswap auto --dry-run             # log decisions, never actually switch
+  cswap auto --status              # is it running, and where is the wave
+  cswap auto --stop                # end the running loop
+  cswap auto --resume              # go on with a wave that was cut short
 
 Defaults live in settings.json in the backup root; flags override them.
         """,
@@ -1395,7 +1453,39 @@ Defaults live in settings.json in the backup root; flags override them.
         action="store_true",
         help="Enable debug logging",
     )
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument(
+        "--status",
+        action="store_true",
+        help="Print whether auto-switch is running and where its wave is, and exit",
+    )
+    control.add_argument(
+        "--stop",
+        action="store_true",
+        help="End the auto-switch loop running in another terminal, and exit",
+    )
+    control.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "Go on with the last wave from the step it was interrupted or "
+            "stopped at, with the lines and settings it was started with"
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.status or args.stop or args.resume:
+        verb = "--status" if args.status else "--stop" if args.stop else "--resume"
+        allowed = {"json", "debug", "status", "stop", "resume"}
+        if args.resume:
+            allowed.add("dry_run")
+        given = [
+            name for name, value in vars(args).items()
+            if name not in allowed and value not in (None, False)
+        ]
+        if given:
+            parser.error(
+                f"{verb} cannot be combined with --{given[0].replace('_', '-')}"
+            )
     if args.seq and args.once:
         parser.error(
             "--seq cannot be combined with --once: a wave's position lives in "
@@ -1407,9 +1497,12 @@ Defaults live in settings.json in the backup root; flags override them.
             "a wave goes, so there is nothing for a strategy to choose"
         )
 
+    from claude_swap import auto_run
     from claude_swap.autoswitch import (
         AutoSwitchEngine,
         AutoSwitchEvent,
+        NoSwitchEvent,
+        TickOutcome,
         parse_sequence_element,
         pct_label,
         sequence_label,
@@ -1452,10 +1545,25 @@ Defaults live in settings.json in the backup root; flags override them.
                 error("Error: Do not run this script as root (unless running in a container)")
                 sys.exit(1)
 
+        if args.status:
+            state = auto_run.status(switcher.backup_dir)
+            print(json.dumps(state) if args.json else _auto_status_line(state))
+            sys.exit(0)
+        if args.stop:
+            stopped = auto_run.stop(switcher.backup_dir)
+            if args.json:
+                print(json.dumps({"schemaVersion": SCHEMA_VERSION, "stopped": stopped}))
+            else:
+                print("Auto-switch stopped" if stopped else "Auto-switch is not running")
+            sys.exit(0)
+
         settings = merged_with_cli(load_settings(switcher.backup_dir), args)
 
         sequence: tuple[str, ...] | None = None
         sequence_bars: tuple[dict[str, float], ...] | None = None
+        resume_at = -1
+        if args.resume:
+            settings, sequence, sequence_bars, resume_at = auto_run.resume_plan(switcher)
         if seq_elements:
             # Resolved before the first tick: a typo in a wave must fail
             # loudly, not silently shorten it. Repeats are kept — naming an
@@ -1485,13 +1593,26 @@ Defaults live in settings.json in the backup root; flags override them.
                 if sequence
                 else {}
             ),
+            **({"resume_at": resume_at} if args.resume else {}),
         )
 
         if args.once:
+            if not args.dry_run and auto_run.is_running(switcher.backup_dir):
+                # Two deciders would undo each other's switches.
+                engine.on_event(NoSwitchEvent(
+                    reason="loop-running",
+                    detail="a running cswap auto already does this",
+                ))
+                sys.exit(TickOutcome.NO_ACTION.value)
             sys.exit(engine.tick().value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
+        # So does SIGHUP, which a closing terminal sends, unless the caller
+        # asked to outlive it (nohup).
+        hangup = getattr(signal, "SIGHUP", None)
+        if hangup is not None and signal.getsignal(hangup) != signal.SIG_IGN:
+            signal.signal(hangup, lambda *_: engine.stop())
         if not args.json:
             weekly = (
                 f", weekly {pct_label(settings.weekly_threshold)}%"
@@ -2246,7 +2367,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         action="store_true",
         help=(
             "Emit machine-readable JSON to stdout (use with 'list', 'status', "
-            "or 'switch'). See README 'JSON output for scripting'."
+            "'switch' or 'login'). See README 'JSON output for scripting'."
         ),
     )
     parser.add_argument(
@@ -2542,8 +2663,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.usable_first and not args.list:
         parser.error("--usable-first can only be used with 'list'")
 
-    if args.json and not (args.list or args.status or args.switch or args.switch_to):
-        parser.error("--json can only be used with 'list', 'status', or 'switch'")
+    if args.json and not (
+        args.list or args.status or args.switch or args.switch_to
+        or args.login is not None
+    ):
+        parser.error(
+            "--json can only be used with 'list', 'status', 'switch', or 'login'"
+        )
 
     if args.json and args.token_status:
         # Token status is not part of the JSON v1 schema; reject rather than
@@ -2572,6 +2698,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
     if args.browser and args.login is None:
         parser.error("--browser can only be used with 'login'")
+
+    if args.browser and args.json:
+        parser.error("--browser cannot be combined with --json, which hands the link over")
 
     if args.account is not None and not args.export:
         parser.error("--account can only be used with 'export'")
@@ -2652,13 +2781,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             )
         elif args.login is not None:
             # A bare `login` carries const="": sign in to another account.
-            switcher.login_account(
-                args.login or None,
-                email=args.email,
-                sso=args.sso,
-                alias=args.alias,
-                open_browser=args.browser,
-            )
+            account = args.login or None
+            options = {"email": args.email, "sso": args.sso, "alias": args.alias}
+            if args.json:
+                _login_json(switcher, account, options)
+            else:
+                switcher.login_account(
+                    account, open_browser=args.browser, **options
+                )
         elif args.remove_account:
             switcher.remove_account(args.remove_account)
         elif args.disable_account is not None:

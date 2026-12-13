@@ -23,6 +23,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Footer, RichLog, Static
+from textual.worker import Worker, WorkerState
 
 from claude_swap import oauth
 from claude_swap.autoswitch import (
@@ -224,6 +225,7 @@ class AutoScreen(Screen):
             self._settings,
             self._emit_from_thread,
             dry_run=dry_run,
+            host="tui",
         )
         self._engine = engine
         self.run_worker(
@@ -242,6 +244,24 @@ class AutoScreen(Screen):
                 style=Palette.from_theme(self.app.current_theme).muted,
             )
         )
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        """Report an engine that ended with an error. Textual sends a worker's
+        state to the node that started it and no further, so not to the app.
+
+        After a live one (another loop is running, say) the screen goes back
+        to watching: the badge must not claim an engine that is not there."""
+        if event.state is not WorkerState.ERROR or event.worker.group != "engine":
+            return
+        self.app.notify(
+            f"Auto-switch engine stopped: {event.worker.error}", severity="error"
+        )
+        if (
+            event.worker.name == "auto-engine-live"
+            and self._engine is not None
+            and not self._engine.dry_run
+        ):
+            self._start_engine(dry_run=True)
 
     def _emit_from_thread(self, event: AutoSwitchEvent) -> None:
         """Engine ``on_event`` callback — runs on the worker thread."""

@@ -12,6 +12,7 @@ import shutil
 import threading
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -5224,7 +5225,8 @@ class ClaudeAccountSwitcher:
         sso: bool = False,
         alias: str | None = None,
         open_browser: bool = False,
-    ) -> None:
+        on_link: Callable[[str], None] | None = None,
+    ) -> dict:
         """Sign in to an account through Claude Code and store the login.
 
         The sign-in runs in a scratch profile (see the ``signin`` module), so
@@ -5268,6 +5270,14 @@ class ClaudeAccountSwitcher:
             open_browser: Let Claude Code open the link in the default
                 browser, which signs in the account that browser already
                 holds. Without it the person opens the printed link.
+            on_link: Gets a link that finishes without a code, instead of
+                one being printed (``signin.run``).
+
+        Returns:
+            ``outcome`` (``_store_sign_in``'s, or ``"cancelled"``) and, for a
+            completed sign-in, the account's ``number`` (None without a
+            slot), ``email``, ``organizationUuid``, and ``active``: whether
+            Claude Code is using it.
         """
         from claude_swap import signin
 
@@ -5312,7 +5322,7 @@ class ClaudeAccountSwitcher:
         elif email is not None and not self._validate_email(email):
             raise ValidationError(f"Invalid email format: {email}")
 
-        if not open_browser:
+        if not open_browser and on_link is None:
             signin.require_code_input()
             wanted = hint if target is not None else "the account to add"
             print(
@@ -5324,11 +5334,12 @@ class ClaudeAccountSwitcher:
                 "without asking. Use a private window for a different one."
             ))
         result = signin.run(
-            self.backup_dir, email=hint, sso=sso, open_browser=open_browser
+            self.backup_dir, email=hint, sso=sso, open_browser=open_browser,
+            **({"on_link": on_link} if on_link is not None else {}),
         )
         if result is None:
             print(dimmed("Sign-in cancelled. Nothing was changed."))
-            return
+            return {"outcome": "cancelled"}
 
         tag = self._get_display_tag(
             result.email, result.organization_name, result.organization_uuid
@@ -5371,13 +5382,20 @@ class ClaudeAccountSwitcher:
                     # either way, and the message below says how to finish.
                     activation_error = e
 
+        summary = {
+            "outcome": outcome,
+            "number": int(account_num) if account_num is not None else None,
+            "email": result.email,
+            "organizationUuid": result.organization_uuid,
+            "active": is_live,
+        }
         if outcome == "unmanaged":
             print(
                 f"{who} is the account Claude Code is signed in as now. "
                 "Nothing was changed. Save it with: cswap add"
             )
             print(dimmed(self._OTHER_ACCOUNT_HINT))
-            return
+            return summary
         if outcome == "kept":
             print(
                 f"{who} is Account {account_num}, the account Claude Code is "
@@ -5388,7 +5406,7 @@ class ClaudeAccountSwitcher:
                 "To replace its login with a new sign-in: "
                 f"cswap login {account_num}"
             ))
-            return
+            return summary
 
         self._usage_store.clear_dead_token([account_num], {account_num: identity})
         if outcome == "added":
@@ -5404,7 +5422,7 @@ class ClaudeAccountSwitcher:
                 else "Claude Code is not signed in."
             )
             print(dimmed(f"{state} To use this account: cswap switch {account_num}"))
-            return
+            return summary
 
         self._logger.info(
             f"Updated credentials for account {account_num} by sign-in: "
@@ -5424,6 +5442,7 @@ class ClaudeAccountSwitcher:
             print(dimmed("Claude Code now uses the new login."))
         if target is None:
             print(dimmed(self._OTHER_ACCOUNT_HINT))
+        return summary
 
     def _store_sign_in(
         self,

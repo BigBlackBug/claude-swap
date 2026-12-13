@@ -19,12 +19,12 @@ Set with `--strategy`, or `cswap config set autoswitch.strategy`.
 - **Leaving and skipping.** An element is left once any of its windows reaches its line. An element already at or over its lines when its turn comes (or quarantined) is skipped, not waited for, so a wave finishes rather than stalls. A target whose token turns out to be dead falls through to the next element.
 - **End.** The last element is the end of the route: the run exits as soon as it is active, and also when every element ahead is spent. Repeat an account to visit it again: `--seq 2 3 2 3 1`, or `--seq 1 2 1` to come back to the first one.
 - **The login moving under it.** A Claude Code session that outlived a switch, a manual `/login` or `cswap switch` can move the login. The wave judges its own element, not the account the config now names: moved onto a later element, it takes that as its next step; moved anywhere else, it switches back to its element, or on from it if that element is spent.
-- **Not used:** the ranking, the hysteresis margin, the no-return rule, the cooldown and the all-exhausted wait. They exist to make an automatic choice safe; a wave's order was chosen by hand. Usage it cannot read counts as room: the wave holds on its element rather than guess.
+- **Not used:** the ranking, the hysteresis margin, the no-return rule, the cooldown and the all-exhausted wait. They exist to make an automatic choice safe; a wave's order was chosen by hand. Usage it cannot read counts as room: the wave holds on its element rather than guess. An element whose login needs a new sign-in counts as spent, so the wave moves on from it.
 - **Freshness.** A tick that would move reads the chain's other accounts again before deciding, as `consume-first` does before it commits; holding ticks keep every account on its normal polling plan.
 
 **Per-element bars.** `/5h<pct>` and `/7d<pct>` (1–100, wider than the settings range, since 100 rides a window to its end and a low bar keeps a window in reserve) after an element give it lines of its own: the 5h bar replaces that account's threshold (global or per-account) for the 5-hour window, the 7d bar replaces the weekly line for the 7-day and `--model` windows. A window left unnamed keeps the line it would otherwise have. They belong to the element, not the account, so `--seq 1/5h50 2 1/5h100` leaves account 1 at half its 5h window the first time and rides it out the second, and `2/7d90` as the last element is landed on only while 2's week is under 90%.
 
-**Flags.** `--threshold`, `--weekly-threshold` and per-account thresholds are the defaults the element bars override. `--seq` cannot be combined with `--once` (the position lives in the running process) or `--strategy` (nothing is left for it to choose); a configured `autoswitch.strategy` is ignored during a wave. API-key accounts cannot be elements: they have no usage windows to leave them on. `--dry-run` reports the switches it would make without making them.
+**Flags.** `--threshold`, `--weekly-threshold` and per-account thresholds are the defaults the element bars override. `--seq` cannot be combined with `--once` (a wave is a loop, and `--once` is one check) or `--strategy` (nothing is left for it to choose); a configured `autoswitch.strategy` is ignored during a wave. API-key accounts cannot be elements: they have no usage windows to leave them on. `--dry-run` reports the switches it would make without making them.
 
 **Output.** Each tick prints one line: the wave step, the active account's alias (or email), the window nearest its own line as used/line, and the element the wave goes to next (`end` where it stops):
 
@@ -33,6 +33,16 @@ Set with `--strategy`, or `cswap config set autoswitch.strategy`.
 ```
 
 The step is left out while the active account is not the wave's element. A hold is not printed again under it; `--json` keeps every event (see [JSON output](json-output.md#cswap-auto---json)).
+
+## One loop at a time: `--status`, `--stop`, `--resume`
+
+Only one `cswap auto` loop runs on a machine, whichever way it was started: the command, the menu bar or the TUI's auto screen. Two would undo each other's switches, so the second one is refused. While a loop runs, `--once` checks nothing and exits `2`. A `--dry-run` is free to run alongside.
+
+- `cswap auto --status` says whether a loop is running, in which mode, and where its wave is. It reads local files only.
+- `cswap auto --stop` ends the loop started by the command and waits until it has gone. With nothing running it says so and exits `0`. A loop in the menu bar or the TUI is not touched: switch it off there. Not available on Windows.
+- `cswap auto --resume` goes on with the last wave from the step it stood on, when it was stopped or cut short (a closed terminal, a reboot). The lines and settings are the ones it was started with. It first returns to that step's account, even if you have signed in to another one meanwhile. It refuses when an account still ahead is no longer managed; a renumbered one is followed.
+
+Closing the terminal ends the loop, unless it was started with `nohup`.
 
 ## Cooldown and hysteresis
 

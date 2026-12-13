@@ -31,7 +31,11 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import launch_agent, oauth, pace
-from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
+from claude_swap.exceptions import (
+    AutoSwitchRunningError,
+    ClaudeSwitchError,
+    CredentialReadError,
+)
 from claude_swap.fsutil import atomic_write_text
 from claude_swap.printer import warning
 from claude_swap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, sentinel_note
@@ -966,6 +970,7 @@ def run(switcher) -> int:
                     load_settings(self.switcher.backup_dir),
                     self._on_engine_event,
                     dry_run=False,
+                    host="menubar",
                 )
             except Exception as e:  # never let a bad start crash the menu bar
                 self.switcher._logger.warning("auto-switch engine failed to start: %s", e)
@@ -983,6 +988,8 @@ def run(switcher) -> int:
             error = None
             try:
                 engine.run_loop()
+            except AutoSwitchRunningError as e:
+                error = str(e)
             except Exception as e:
                 error = f"{type(e).__name__}: {e}"
                 self.switcher._logger.debug("auto-switch engine crashed", exc_info=True)

@@ -56,6 +56,34 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 
 During a scripted wave (`--seq`), `poll` events also carry `alias` (the active account's, when it has one), `barsPct` (window → the line the active account is judged by this tick, the element's own bars applied) and `wave` (`{"step": 1-based position or null while the active account is not the wave's element, "of": chain length, "next": {"number", "email", "alias"} or null when the wave ends}`). Its switches have `"trigger": "sequence"`, and the run's last event is a `no-switch` with `"reason": "sequence-finished"`.
 
+### `cswap auto --status --json`
+
+One object about the loop running on this machine, or the last one that did:
+
+| Field | Meaning |
+|---|---|
+| `running` | a loop is running now |
+| `status` | `running`; `finished` or `exhausted` (the wave reached its end, or had no account with room left); `stopped`; `interrupted` (the process is gone without having ended the run); `idle` (none has run) |
+| `resumable` | `cswap auto --resume` has a wave to go on with |
+| `host` | `cli`, `menubar` or `tui`. `--stop` ends only a `cli` one |
+| `mode` | `wave` or `limits` |
+| `step` | 1-based position in `route`, or null before the first element |
+| `route` | the wave: `number`, `email`, `organizationUuid`, `alias` and `bars` (window → the element's own line) per element, as they were at the start |
+| `settings` | the auto-switch settings in effect |
+| `lastPoll`, `lastSwitch` | the latest such event, as `cswap auto --json` emits it |
+| `pid`, `startedAt`, `updatedAt`, `endedAt` | the process, and UTC times |
+
+Everything after `resumable` is absent when no loop has run. `cswap auto --stop --json` prints `{"schemaVersion": 1, "stopped": true|false}`.
+
+## `cswap login --json`
+
+For a program that signs an account in. One JSON object per line:
+
+1. `{"schemaVersion": 1, "event": "link", "url": …}`: open it in a browser window where the right account can sign in, a private one for instance. The sign-in comes back by itself; there is no code to paste. The browser has to be on this machine.
+2. `{"schemaVersion": 1, "event": "result", "outcome": …, "number": …, "email": …, "organizationUuid": …, "active": …}`, or an error object with exit code 1.
+
+`outcome` is `added`, `updated`, `kept` (the account Claude Code is using; its login was left alone), `unmanaged` (the same, but the account has no slot: `cswap add` saves it) or `cancelled`, which carries no other fields. Ending the process cancels the sign-in. Not available on Windows.
+
 ## `cswap tokens --json`
 
 `{"schemaVersion": 1, "hours": …, "totals": {…}, "prompts": […]}`. `totals` maps an account number (`"?"` when unknown) to `sent`, `received`, `calls`, `prompts`, `cacheRead`, `uncertainCalls` and `uncertainSent`. Each entry of `prompts`, oldest first, has `ts` (when it was sent, as a UTC ISO time like `2026-12-01T09:30:00Z`), `account`, `accounts`, `project` (folder name only), `calls`, `sent`, `received`, `cacheRead`, `peakContext` and `models` (model id → calls). No prompt or reply text is included.

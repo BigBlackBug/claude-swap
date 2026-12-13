@@ -697,3 +697,27 @@ def test_the_relogin_note_names_the_account_when_it_is_known():
     assert sentinel_note(USAGE_RELOGIN_REQUIRED).endswith("run: cswap login")
     assert sentinel_note(USAGE_API_KEY, 3) == SENTINEL_NOTES[USAGE_API_KEY]
     assert sentinel_note("some other state", 3) == "some other state"
+
+
+# -- what a frontend gets back -----------------------------------------------
+
+
+@pytest.mark.parametrize("who, account, expected", [
+    (B, None, {"outcome": "added", "number": 2, "active": False}),
+    (A, None, {"outcome": "kept", "number": 1, "active": True}),
+    (A, "1", {"outcome": "updated", "number": 1, "active": True}),
+])
+def test_the_result_says_where_the_login_went(
+    temp_home: Path, who, account, expected
+):
+    s = _switcher(temp_home)
+    with patch("claude_swap.signin.run", return_value=_sign_in(*who)) as run:
+        result = s.login_account(account, on_link=lambda _url: None)
+    assert result == {**expected, "email": who[0], "organizationUuid": who[1]}
+    assert "on_link" in run.call_args.kwargs
+
+
+def test_a_cancelled_sign_in_says_so(temp_home: Path):
+    s = _switcher(temp_home)
+    with patch("claude_swap.signin.run", return_value=None):
+        assert s.login_account(on_link=lambda _url: None) == {"outcome": "cancelled"}

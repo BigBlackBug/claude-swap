@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -370,3 +371,71 @@ def test_a_closed_input_cannot_carry_the_code():
 
     with pytest.raises(SignInError, match="nowhere to paste"):
         signin.require_code_input(read)
+
+
+# -- the link handed to a frontend -------------------------------------------
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch):
+    """A `claude` that opens its browser on a link, then does ``then``."""
+    def install(then: str) -> None:
+        bin_dir = tmp_path / "fake bin"
+        bin_dir.mkdir()
+        script = bin_dir / "claude"
+        script.write_text(
+            '#!/bin/sh\necho "Paste code here"\n'
+            '"$BROWSER" "https://example.com/a?b=c&d=e%20f"\n' + then
+        )
+        script.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return install
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
+class TestLink:
+    def test_it_is_passed_on_once_and_the_login_is_read_back(
+        self, backup, fake_claude, capfd
+    ):
+        stored = json.dumps({"oauthAccount": ACCOUNT})
+        fake_claude(
+            f"sleep 0.4\nprintf %s '{stored}' > \"$CLAUDE_CONFIG_DIR/.claude.json\"\n"
+            f"printf %s '{CREDS}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n"
+        )
+        links = []
+
+        result = signin.run(backup, on_link=links.append)
+
+        assert links == ["https://example.com/a?b=c&d=e%20f"]
+        assert result is not None and result.email == "b@example.com"
+        assert capfd.readouterr().out == ""
+        assert not signin.scratch_dir(backup).exists()
+
+    def test_a_cancel_ends_claude_code_and_cleans_up(
+        self, backup, fake_claude, tmp_path
+    ):
+        pid_file = tmp_path / "pid"
+        fake_claude(f"echo $$ > '{pid_file}'\nexec sleep 60\n")
+
+        def cancel(_url: str) -> None:
+            deadline = time.monotonic() + 10
+            while not (pid_file.exists() and pid_file.read_text().strip()):
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            raise KeyboardInterrupt
+
+        assert signin.run(backup, on_link=cancel) is None
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+        assert not signin.scratch_dir(backup).exists()
+
+    def test_a_failed_sign_in_is_an_error(self, backup, fake_claude):
+        fake_claude("exit 3\n")
+        with pytest.raises(SignInError, match="exit 3"):
+            signin.run(backup, on_link=lambda _url: None)
+
+
+def test_the_link_is_refused_on_windows(monkeypatch, backup):
+    monkeypatch.setattr(signin.sys, "platform", "win32")
+    with pytest.raises(SignInError, match="Windows"):
+        signin.run(backup, on_link=lambda _url: None)

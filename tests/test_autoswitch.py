@@ -31,7 +31,11 @@ from claude_swap.autoswitch import (
     pct_label,
     sequence_label,
 )
-from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import (
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_RELOGIN_REQUIRED,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.usage_store import FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
@@ -8600,6 +8604,25 @@ class TestSequenceOnUpstreamLines:
             "1": _usage7(5, 5), "2": _usage7(95, 5), "3": _usage7(5, 5),
         }) is TickOutcome.SWITCHED
         assert h.active_number() == 1
+
+    def test_an_element_whose_login_died_under_the_wave_is_left(self, temp_home):
+        """A dead refresh token never recovers without a new sign-in, so
+        holding on it would hold forever."""
+        h = self._harness(temp_home, ("2", "3", "1"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": USAGE_RELOGIN_REQUIRED, "3": _usage7(5, 5),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_an_element_whose_token_only_lapsed_is_held(self, temp_home):
+        """An expired access token is renewed on a later pass."""
+        h = self._harness(temp_home, ("2", "3", "1"))
+        h.tick_with_usage({"1": _usage7(5, 5), "2": _usage7(5, 5), "3": _usage7(5, 5)})
+        assert h.tick_with_usage({
+            "1": _usage7(5, 5), "2": USAGE_TOKEN_EXPIRED, "3": _usage7(5, 5),
+        }) is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
 
     def test_a_move_refreshes_the_chain_before_deciding(self, temp_home):
         """The step that leaves an element reads the chain's other accounts

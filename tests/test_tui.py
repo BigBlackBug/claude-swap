@@ -1613,6 +1613,33 @@ class TestAutoScreen:
             assert fake_engine.instances[0].stopped is True
             assert fake_engine.instances[1].dry_run is False
 
+    async def test_a_refused_live_engine_goes_back_to_watching(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        """Another process runs the loop: the badge must not say LIVE."""
+        from claude_swap.exceptions import AutoSwitchRunningError
+
+        watch = fake_engine.run_loop
+
+        def run_loop(engine):
+            if not engine.dry_run:
+                raise AutoSwitchRunningError("Auto-switch is already running")
+            return watch(engine)
+
+        monkeypatch.setattr(fake_engine, "run_loop", run_loop)
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            assert [e.dry_run for e in fake_engine.instances] == [True, False, True]
+            assert app.screen.query_one("#mode-badge").has_class("dry")
+
     async def test_back_stops_engine_and_restores_fetching(
         self, tmp_path, fake_engine
     ):

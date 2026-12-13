@@ -59,7 +59,12 @@ from typing import ClassVar
 
 from claude_swap import oauth, poll_policy
 from claude_swap.exceptions import ClaudeSwitchError
-from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
+from claude_swap.auto_run import AutoRun, describe_route, settings_record
+from claude_swap.json_output import (
+    SCHEMA_VERSION,
+    USAGE_RELOGIN_REQUIRED,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
 from claude_swap.models import AccountPolicy
@@ -874,14 +879,15 @@ class AutoSwitchEngine:
         clock: Callable[[], float] = time.time,
         sequence: Sequence[str] | None = None,
         sequence_bars: Sequence[dict[str, float]] | None = None,
+        resume_at: int = -1,
+        host: str = "cli",
     ):
         self.switcher = switcher
         self.settings = settings
         # Scripted wave (`cswap auto --seq 2 3 1`): the caller declares the
         # order, the switch lines still decide when to leave. The position
-        # lives here and nowhere else — not in settings.json, not in the
-        # state file — because the wave belongs to this process: stop it and
-        # the wave is over. See `_wave_tick`.
+        # lives here; ``run_loop`` records it as it moves, so a wave cut short
+        # can go on from it (``resume_at``). See `_wave_tick`.
         self._sequence: tuple[str, ...] | None = (
             tuple(sequence) if sequence is not None else None
         )
@@ -898,7 +904,10 @@ class AutoSwitchEngine:
         ):
             raise ValueError("a sequence needs elements, and one bars entry each")
         # Index of the element the wave stands on; -1 until it reaches one.
-        self._seq_pos = -1
+        self._seq_pos = resume_at
+        # Until the wave is back on that element, a later copy of the account
+        # in use is a coincidence, not a step forward. See `_position_of`.
+        self._resuming = resume_at >= 0
         # Account → chain position for this tick's targets, so a landing is
         # credited to the element aimed at. Searching the chain for the
         # account would find its first copy, which per-element bars may have
@@ -906,6 +915,10 @@ class AutoSwitchEngine:
         self._seq_landing: dict[str, int] = {}
         # Set once the wave has nothing left to do; `run_loop` returns.
         self._seq_done = False
+        self._seq_exhausted = False
+        # Where the loop runs ("cli", "menubar", "tui"), for its record.
+        self.host = host
+        self._run: AutoRun | None = None
         # Model(s) whose per-model weekly limit also binds the switch decision
         # (empty = account-wide 5h/7d only). ``settings.model`` is a comma-
         # separated list ("Fable", "Opus,Sonnet", "all"); parse once here and
@@ -2054,7 +2067,8 @@ class AutoSwitchEngine:
         the tick cannot read counts as "not spent": the active element holds
         rather than guessing, and a target is tried, a dead token falling
         through to the next one on ``_activate_first``. A quarantined target
-        counts as spent.
+        counts as spent, and so does any element that needs a new sign-in,
+        the active one included: no later pass brings its login back.
 
         Moving is rare and imminent, so a tick that would move (or end the
         wave) first refreshes the chain's other accounts and decides again on
@@ -2079,6 +2093,7 @@ class AutoSwitchEngine:
         def spent_now() -> list[bool]:
             return [
                 (chain[p] != current and chain[p] in quarantined)
+                or usage.get(chain[p]) == USAGE_RELOGIN_REQUIRED
                 or self._over_lines(usage.get(chain[p]), lines[p])
                 for p in range(len(chain))
             ]
@@ -2112,6 +2127,8 @@ class AutoSwitchEngine:
                 wave=self._wave_view(current, spent),
             )
         )
+        if self._seq_pos >= 0 and current == chain[self._seq_pos]:
+            self._resuming = False
         # A wave neither fails over nor idles: its job is to be on its
         # element, so these counters have nothing to count here.
         self._unhealthy_ticks = 0
@@ -2120,6 +2137,7 @@ class AutoSwitchEngine:
             done = verdict in ("finished", "exhausted")
             if done:
                 self._seq_done = True
+                self._seq_exhausted = verdict == "exhausted"
             self._emit(
                 NoSwitchEvent(
                     reason="sequence-finished" if done else "below-threshold",
@@ -2197,7 +2215,8 @@ class AutoSwitchEngine:
         Before the wave reaches an element only the head counts. After, its
         own element counts, or the earliest LATER copy of the account (a move
         forward by hand is the wave's next step); an element already walked
-        does not.
+        does not. A resumed wave first goes back to its element: who was
+        logged in meanwhile says nothing about the route.
         """
         assert self._sequence is not None
         chain = self._sequence
@@ -2205,6 +2224,8 @@ class AutoSwitchEngine:
             return 0 if current == chain[0] else -1
         if current == chain[self._seq_pos]:
             return self._seq_pos
+        if self._resuming:
+            return -1
         return next(
             (p for p in range(self._seq_pos + 1, len(chain)) if chain[p] == current),
             -1,
@@ -2282,6 +2303,7 @@ class AutoSwitchEngine:
         assert self._sequence is not None
         if outcome is not TickOutcome.SWITCHED or num is None:
             return outcome
+        self._resuming = False
         pos = self._seq_landing.get(num)
         if pos is None or pos == self._seq_pos:
             # Back on our own element after an outside move: the position
@@ -3493,7 +3515,22 @@ class AutoSwitchEngine:
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
 
     def _emit(self, event: AutoSwitchEvent) -> None:
+        if self._run is not None:
+            self._record_event(event)
         self.on_event(event)
+
+    def _record_event(self, event: AutoSwitchEvent) -> None:
+        assert self._run is not None
+        changes: dict = {"step": self._step()}
+        if event.kind in ("poll", "switch"):
+            changes["lastPoll" if event.kind == "poll" else "lastSwitch"] = (
+                event.to_json()
+            )
+        self._run.update(**changes)
+
+    def _step(self) -> int | None:
+        """The element the wave stands on, counted from 1; None before it."""
+        return self._seq_pos + 1 if self._seq_pos >= 0 else None
 
     # -- loop -------------------------------------------------------------------
 
@@ -3574,6 +3611,38 @@ class AutoSwitchEngine:
             return delay
 
     def run_loop(self) -> int:
+        """Run until :meth:`stop`, as the only loop on this machine.
+
+        Raises ``AutoSwitchRunningError`` when another one is running. A dry
+        run switches nothing, so it neither needs that nor records itself.
+        """
+        if self.dry_run:
+            return self._loop()
+        chain = self._sequence
+        run = AutoRun(self.switcher.backup_dir, {
+            "host": self.host,
+            "mode": "wave" if chain else "limits",
+            "settings": settings_record(self.settings),
+            "route": (
+                describe_route(self.switcher, chain, self._seq_bars) if chain else []
+            ),
+            "step": self._step(),
+        })
+        if not run.begin(self._stop):
+            return 0
+        self._run = run
+        try:
+            return self._loop()
+        finally:
+            self._run = None
+            run.update(step=self._step())
+            run.end(
+                "stopped" if not self._seq_done
+                else "exhausted" if self._seq_exhausted
+                else "finished"
+            )
+
+    def _loop(self) -> int:
         """Tick forever (until :meth:`stop`); a failing tick never kills it."""
         # Once per loop, not per tick: a settings key nothing reads would
         # otherwise leave the loop running on a default with no trace of why.
@@ -3595,6 +3664,8 @@ class AutoSwitchEngine:
             if self._seq_done:
                 # The wave walked its chain: a finite job, done.
                 return 0
+            if self._run is not None:
+                self._run.update(step=self._step())
             delay = self._next_delay(outcome)
             if delay > self.settings.interval_seconds * 1.5:
                 until = datetime.now(timezone.utc) + timedelta(seconds=delay)

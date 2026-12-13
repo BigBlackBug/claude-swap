@@ -239,11 +239,6 @@ class CswapApp(App):
         elif event.worker.group == "action":
             self.busy = False
             self.notify(f"Action failed: {event.worker.error}", severity="error")
-        elif event.worker.group == "engine":
-            self.notify(
-                f"Auto-switch engine stopped: {event.worker.error}",
-                severity="error",
-            )
 
     # -- mutating actions (single-flight, captured, off-thread) ---------------
 

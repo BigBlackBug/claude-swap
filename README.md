@@ -322,16 +322,6 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 
 </details>
 
-## Herdr panel
-
-An account switcher for the [Herdr](https://herdr.dev) desktop app: a button in the top bar with the active account and its limit, and a panel for switching, sign-in, names, limits and waves. From a checkout of this repository:
-
-```bash
-herdr/install.sh
-```
-
-Then choose the new layout in Settings → Look. Details are in [docs/herdr.md](docs/herdr.md).
-
 ## Advanced
 
 ### Configuration

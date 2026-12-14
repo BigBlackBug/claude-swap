@@ -11,7 +11,6 @@ Read [docs/architecture.md](docs/architecture.md) first. It says which module ow
 - `uv sync` installs the locked dependencies.
 - `uv run pytest` runs the whole suite, in parallel by default.
 - `uv run pytest tests/test_usage_store.py` runs one file. Prefer this while you work.
-- `node --test herdr/cswap/*.test.mjs` tests the Herdr panel.
 
 No linter or formatter is configured. Match the style of the file you are in.
 
